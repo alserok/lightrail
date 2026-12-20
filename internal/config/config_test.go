@@ -1,0 +1,426 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const validConfig = `
+port: 16001
+log_level: debug
+throughput:
+  max_concurrent_connections: 64
+rules:
+  - endpoint:
+      type: wildcard
+      value: "*.example.com"
+    rule:
+      redirect_port: 16001
+      mark: 2000
+      mitm_hosts: ["api.github.com", "*.openai.com"]
+      mitm_ca_cert: /tmp/lightrail-test-ca.crt
+      mitm_ca_key: /tmp/lightrail-test-ca.key
+      exclude_cidrs: ["127.0.0.0/8", "169.254.169.254/32"]
+      upstream_timeout: 5s
+      max_request_bytes: 1024
+      max_response_bytes: 2048
+      schema:
+        type: object
+        required: [jsonrpc, method]
+        properties:
+          jsonrpc: { const: "2.0" }
+          method: { type: string }
+  - endpoint:
+      value: api.github.com
+    rule:
+      redirect_port: 16001
+      mark: 1337
+      upstream_timeout: 30s
+  - endpoint:
+      value: example.com
+    rule:
+secrets_provider:
+  - provider:
+      vault:
+        address: https://vault.internal
+        namespace: corp
+        auth:
+          method: kubernetes
+          role: lightrail
+    bindings:
+      - name: github-token
+        endpoint: { type: exact, value: api.github.com }
+        ref: "vault://secret/data/agents/github#token"
+        inject: { header: Authorization, prefix: "Bearer " }
+        ttl: 5m
+  - provider:
+      aws:
+        region: us-east-1
+    bindings:
+      - name: local-key
+        endpoint: { type: exact, value: api.github.com }
+        ref: "env://LOCAL_KEY"
+        inject: { header: X-Local-Key }
+  - provider:
+      gcp:
+        project: corp-prod
+  - provider:
+      azure:
+        vault_url: https://corp.vault.azure.net
+  - provider:
+      kubernetes:
+        namespace: agents
+  - provider:
+      file:
+        path: /var/lib/lightrail/secrets.enc
+        key_env: LIGHTRAIL_MASTER_KEY
+tracing:
+  service_name: lightrail-test
+  otlp_endpoint: "otel-collector:4317"
+  insecure: true
+  headers:
+    x-tenant: test
+  sample_ratio: 0.5
+`
+
+func writeConfig(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	return path
+}
+
+func TestParseValid(t *testing.T) {
+	cfg, err := Parse([]byte(validConfig))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	if cfg.Port != 16001 || cfg.LogLevel != LogLevelDebug {
+		t.Fatalf("root = %#v", cfg)
+	}
+	if cfg.Throughput.MaxConcurrentConnections != 64 {
+		t.Fatalf("max_concurrent_connections = %d, want 64", cfg.Throughput.MaxConcurrentConnections)
+	}
+	if len(cfg.Rules) != 3 {
+		t.Fatalf("rules = %#v, want 3", cfg.Rules)
+	}
+
+	first := cfg.Rules[0]
+	if first.Endpoint.Type == nil || *first.Endpoint.Type != "wildcard" || first.Endpoint.Value != "*.example.com" {
+		t.Fatalf("endpoint = %#v", first.Endpoint)
+	}
+	if first.Rule == nil || first.Rule.RedirectPort != 16001 || first.Rule.Mark != 2000 {
+		t.Fatalf("traffic = %#v", first.Rule)
+	}
+	if first.Rule.UpstreamTimeout.Std() != 5*time.Second {
+		t.Fatalf("upstream_timeout = %v, want 5s", first.Rule.UpstreamTimeout.Std())
+	}
+	if first.Rule.MaxRequestBytes != 1024 || first.Rule.MaxResponseBytes != 2048 {
+		t.Fatalf("traffic limits = %#v", first.Rule)
+	}
+
+	secrets := cfg.SecretsProvider[0]
+	if secrets.Provider.Vault == nil || secrets.Provider.Vault.Auth.Role != "lightrail" {
+		t.Fatalf("vault provider = %#v", secrets.Provider.Vault)
+	}
+	if len(secrets.Bindings) != 1 {
+		t.Fatalf("bindings = %#v", secrets.Bindings)
+	}
+	if secrets.Bindings[0].TTL.Std() != 5*time.Minute {
+		t.Fatalf("binding ttl = %v, want 5m", secrets.Bindings[0].TTL.Std())
+	}
+	if secrets.Bindings[0].Inject.Header != "Authorization" {
+		t.Fatalf("binding inject = %#v", secrets.Bindings[0].Inject)
+	}
+	if got := secrets.Bindings[0].Endpoint.Value; got != "api.github.com" {
+		t.Fatalf("binding endpoint = %q", got)
+	}
+
+	tracing := cfg.Tracing
+	if tracing == nil || tracing.ServiceName != "lightrail-test" || tracing.OTLPEndpoint != "otel-collector:4317" {
+		t.Fatalf("tracing = %#v", tracing)
+	}
+	if tracing.SampleRatio != 0.5 || !tracing.Insecure || tracing.Headers["x-tenant"] != "test" {
+		t.Fatalf("tracing = %#v", tracing)
+	}
+
+	second := cfg.Rules[1]
+	if second.Endpoint.Type != nil || second.Endpoint.Value != "api.github.com" {
+		t.Fatalf("second endpoint = %#v", second.Endpoint)
+	}
+	if second.Rule == nil || second.Rule.RedirectPort != 16001 || second.Rule.Mark != 1337 {
+		t.Fatalf("second traffic defaults = %#v", second.Rule)
+	}
+	if second.Rule.UpstreamTimeout.Std() != 30*time.Second {
+		t.Fatalf("second upstream_timeout = %v, want 30s", second.Rule.UpstreamTimeout.Std())
+	}
+	if second.Rule.MaxRequestBytes != 1<<20 || second.Rule.MaxResponseBytes != 8<<20 {
+		t.Fatalf("second traffic limits = %#v", second.Rule)
+	}
+
+	third := cfg.Rules[2]
+	if third.Endpoint.Value != "example.com" {
+		t.Fatalf("third endpoint = %#v", third.Endpoint)
+	}
+	if third.Rule == nil || third.Rule.RedirectPort != 16001 || third.Rule.Mark != 1337 {
+		t.Fatalf("third traffic defaults = %#v", third.Rule)
+	}
+	if third.Rule.UpstreamTimeout.Std() != 30*time.Second {
+		t.Fatalf("third upstream_timeout = %v, want 30s", third.Rule.UpstreamTimeout.Std())
+	}
+	if third.Rule.MaxRequestBytes != 1<<20 || third.Rule.MaxResponseBytes != 8<<20 {
+		t.Fatalf("third traffic limits = %#v", third.Rule)
+	}
+}
+
+func TestParseDefaults(t *testing.T) {
+	cfg, err := Parse([]byte("{}\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	if cfg.Port != 15001 || cfg.LogLevel != LogLevelInfo {
+		t.Fatalf("root defaults = %#v", cfg)
+	}
+	if cfg.Throughput.MaxConcurrentConnections != 1024 {
+		t.Fatalf("throughput default = %d", cfg.Throughput.MaxConcurrentConnections)
+	}
+	if len(cfg.Rules) != 0 {
+		t.Fatalf("rules = %#v, want none", cfg.Rules)
+	}
+}
+
+func TestRuleDefaults(t *testing.T) {
+	cfg, err := Parse([]byte("rules:\n  - endpoint: { value: example.com }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(cfg.Rules) != 1 {
+		t.Fatalf("rules = %#v", cfg.Rules)
+	}
+
+	if cfg.Rules[0].Rule == nil {
+		t.Fatal("omitted rule was not normalized to defaults")
+	}
+	if cfg.Rules[0].Rule.RedirectPort != 15001 || cfg.Rules[0].Rule.Mark != 1337 {
+		t.Fatalf("traffic defaults = %#v", cfg.Rules[0].Rule)
+	}
+	if cfg.Rules[0].Rule.UpstreamTimeout.Std() != 30*time.Second {
+		t.Fatalf("upstream_timeout = %v, want 30s", cfg.Rules[0].Rule.UpstreamTimeout.Std())
+	}
+	if cfg.Rules[0].Rule.MaxRequestBytes != 1<<20 || cfg.Rules[0].Rule.MaxResponseBytes != 8<<20 {
+		t.Fatalf("traffic limits = %#v", cfg.Rules[0].Rule)
+	}
+}
+
+func TestParseRedirectPortFollowsListener(t *testing.T) {
+	cfg, err := Parse([]byte("port: 17001\nrules:\n  - endpoint: { value: example.com }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Rules[0].Rule == nil || cfg.Rules[0].Rule.RedirectPort != 17001 {
+		t.Fatalf("redirect_port = %d, want 17001", cfg.Rules[0].Rule.RedirectPort)
+	}
+}
+
+func TestParseRejectsUnknownFields(t *testing.T) {
+	docs := map[string]string{
+		"root":     "bogus: true\n",
+		"rule":     "rules:\n  - bogus: 1\n",
+		"endpoint": "rules:\n  - endpoint:\n      bogus: 1\n",
+		"tracing":  "tracing:\n  bogus: 1\n",
+		"binding":  "secrets_provider:\n  - provider: {}\n    bindings:\n      - name: x\n        endpoint: { value: example.com }\n        ref: env://X\n        inject: { header: X }\n        bogus: 1\n",
+	}
+	for name, doc := range docs {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte(doc))
+			if err == nil || !strings.Contains(err.Error(), "field bogus not found") {
+				t.Fatalf("Parse() error = %v, want unknown field", err)
+			}
+		})
+	}
+}
+
+func TestParseRejectsEmptyAndMultipleDocuments(t *testing.T) {
+	if _, err := Parse(nil); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("Parse(nil) error = %v, want empty", err)
+	}
+	if _, err := Parse([]byte("port: 15001\n---\nport: 15002\n")); err == nil || !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Fatalf("Parse() error = %v, want multiple documents", err)
+	}
+}
+
+func TestParseInvalidValues(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"port", "port: 70000\n", "port must be between"},
+		{"log level", "log_level: verbose\n", "log_level must be"},
+		{"throughput", "throughput: { max_concurrent_connections: 0 }\n", "max_concurrent_connections must be > 0"},
+		{"endpoint value", "rules:\n  - endpoint: { value: \"\" }\n", "value is required"},
+		{"endpoint type", "rules:\n  - endpoint: { type: glob, value: example.com }\n", "type must be exact"},
+		{"endpoint exact wildcard", "rules:\n  - endpoint: { type: exact, value: \"*.example.com\" }\n", "contains a wildcard"},
+		{"endpoint regexp", "rules:\n  - endpoint: { type: regexp, value: \"[\" }\n", "not a valid regular expression"},
+		{"redirect mismatch", "port: 15001\nrules:\n  - endpoint: { value: example.com }\n    rule:\n      redirect_port: 15002\n", "must match port"},
+		{"mark", "rules:\n  - endpoint: { value: example.com }\n    rule:\n      mark: -1\n", "mark must be between"},
+		{"cidr", "rules:\n  - endpoint: { value: example.com }\n    rule:\n      exclude_cidrs: [not-a-cidr]\n", "not a valid CIDR"},
+		{"mitm broad", "rules:\n  - endpoint: { value: example.com }\n    rule:\n      mitm_hosts: [\"*\"]\n", "too broad"},
+		{"timeout", "rules:\n  - endpoint: { value: example.com }\n    rule:\n      upstream_timeout: -1s\n", "upstream_timeout must be > 0"},
+		{"request bytes", "rules:\n  - endpoint: { value: example.com }\n    rule:\n      max_request_bytes: -1\n", "max_request_bytes must be > 0"},
+		{"duplicate binding", `
+secrets_provider:
+  - provider: {}
+    bindings:
+      - name: token
+        endpoint: { value: example.com }
+        ref: env://A
+        inject: { header: A }
+      - name: token
+        endpoint: { value: example.com }
+        ref: env://B
+        inject: { header: B }
+`, "duplicated"},
+		{"two inject targets", `
+secrets_provider:
+  - provider: {}
+    bindings:
+      - name: token
+        endpoint: { value: example.com }
+        ref: env://A
+        inject: { header: A, query: b }
+`, "exactly one of"},
+		{"unsupported scheme", `
+secrets_provider:
+  - provider: {}
+    bindings:
+      - name: token
+        endpoint: { value: example.com }
+        ref: "s3://bucket/key"
+        inject: { header: A }
+`, "unsupported scheme"},
+		{"provider missing", `
+secrets_provider:
+  - provider: {}
+    bindings:
+      - name: token
+        endpoint: { value: example.com }
+        ref: "vault://secret/data/x#token"
+        inject: { header: A }
+`, "provider is not configured"},
+		{"sample ratio", "tracing: { service_name: test, sample_ratio: 1.5 }\n", "sample_ratio must be between"},
+		{"tracing endpoint", "tracing: { service_name: test, otlp_endpoint: \"bad endpoint\" }\n", "host:port"},
+		{"vault address", `
+secrets_provider:
+  - provider:
+      vault:
+        address: not-a-url
+        auth: { method: token }
+`, "must be an absolute URL"},
+		{"vault role", `
+secrets_provider:
+  - provider:
+      vault:
+        address: https://vault.internal
+        auth: { method: kubernetes }
+`, "auth.role is required"},
+		{"file key", `
+secrets_provider:
+  - provider:
+      file: { path: /tmp/secrets.enc }
+`, "requires key_env or key_file"},
+		{"unsupported injection", `
+secrets_provider:
+  - provider: {}
+    bindings:
+      - name: token
+        endpoint: { value: example.com }
+        ref: env://TOKEN
+        inject: { env: TOKEN }
+`, "unsupported for outbound HTTP"},
+		{"azure https", `
+secrets_provider:
+  - provider:
+      azure: { vault_url: "http://vault.azure.net" }
+`, "must use https"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.doc))
+			if err == nil {
+				t.Fatal("Parse() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Parse() error = %q, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadAndMustLoad(t *testing.T) {
+	path := writeConfig(t, validConfig)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Port != 16001 {
+		t.Fatalf("Port = %d, want 16001", cfg.Port)
+	}
+
+	must := MustLoad(path)
+	if must == nil || must.Port != 16001 {
+		t.Fatalf("MustLoad() = %#v", must)
+	}
+}
+
+func TestMustLoadPanicsOnError(t *testing.T) {
+	path := writeConfig(t, "port: 70000\n")
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("MustLoad() did not panic")
+		}
+	}()
+	_ = MustLoad(path)
+}
+
+func TestMustLoadPanicsOnMissingFile(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("MustLoad() did not panic")
+		}
+	}()
+	_ = MustLoad(filepath.Join(t.TempDir(), "missing.yaml"))
+}
+
+func TestDurationRoundTrip(t *testing.T) {
+	cfg, err := Parse([]byte("rules:\n  - endpoint: { value: example.com }\n    rule:\n      upstream_timeout: 250ms\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Rules[0].Rule.UpstreamTimeout.Std() != 250*time.Millisecond {
+		t.Fatalf("upstream_timeout = %v, want 250ms", cfg.Rules[0].Rule.UpstreamTimeout.Std())
+	}
+	value, err := cfg.Rules[0].Rule.UpstreamTimeout.MarshalYAML()
+	if err != nil {
+		t.Fatalf("MarshalYAML() error = %v", err)
+	}
+	if value != "250ms" {
+		t.Fatalf("MarshalYAML() = %v, want 250ms", value)
+	}
+}
+
+func TestDurationRejectsNonString(t *testing.T) {
+	_, err := Parse([]byte("rules:\n  - endpoint: { value: example.com }\n    rule:\n      upstream_timeout: 30\n"))
+	if err == nil || !strings.Contains(err.Error(), "must be a string") {
+		t.Fatalf("Parse() error = %v, want string requirement", err)
+	}
+}

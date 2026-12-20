@@ -1,0 +1,28 @@
+# Kubernetes Secret example.
+# The sidecar service account needs get permission for this Secret.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+
+rules:
+  - endpoint:
+      type: exact
+      value: api.example.com
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+secrets_provider:
+  - provider:
+      kubernetes:
+        namespace: agents
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: api.example.com }
+        # Secret name and data key, separated by #. The namespace comes from
+        # the provider config (agents).
+        ref: "k8s://api-token#token"
+        inject:
+          header: Authorization
+          prefix: "Bearer "

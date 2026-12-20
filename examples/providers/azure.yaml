@@ -1,0 +1,27 @@
+# Azure Key Vault example.
+# Authenticate with DefaultAzureCredential (for example, workload identity).
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+
+rules:
+  - endpoint:
+      type: exact
+      value: api.example.com
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+secrets_provider:
+  - provider:
+      azure:
+        vault_url: "https://lightrail-demo.vault.azure.net"
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: api.example.com }
+        # The provider resolves this secret name in the configured vault.
+        ref: "azure-kv://api-token"
+        inject:
+          header: Authorization
+          prefix: "Bearer "

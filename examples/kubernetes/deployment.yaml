@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lightrail-app
+  labels:
+    app: lightrail-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lightrail-app
+  template:
+    metadata:
+      labels:
+        app: lightrail-app
+    spec:
+      # Service account used by Lightrail for k8s:// secret references.
+      serviceAccountName: lightrail
+      initContainers:
+        # Installs netfilter redirect rules to capture outbound egress.
+        - name: lightrail-redirect
+          image: alpine:3.20
+          command:
+            - sh
+            - -c
+            - |
+              # Redirect outbound TCP (except DNS) to Lightrail's listener.
+              iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
+              iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-port 15001
+              # Save rules so they persist (best-effort).
+              iptables-save > /dev/null 2>&1 || true
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+            runAsUser: 0
+      containers:
+        - name: app
+          image: your-app-image:latest
+          # App sends egress normally; redirect rules capture it transparently.
+        - name: lightrail
+          image: alserok/lightrail:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/lightrail/config.yaml"
+          ports:
+            - containerPort: 15001
+          volumeMounts:
+            - name: lightrail-config
+              mountPath: /etc/lightrail
+              readOnly: true
+            # Mount provider credential files / CA certs as needed:
+            # - name: lightrail-certs
+            #   mountPath: /etc/lightrail/certs
+            #   readOnly: true
+          env:
+            # Example: env-based secret (env://API_TOKEN)
+            - name: API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: api-token
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: lightrail-config
+          configMap:
+            name: lightrail-config
+        # - name: lightrail-certs
+        #   secret:
+        #     secretName: lightrail-mtls-certs

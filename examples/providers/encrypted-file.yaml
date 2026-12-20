@@ -1,0 +1,26 @@
+# Encrypted local secrets file.
+# Each JSON value is base64(nonce || AES-256-GCM ciphertext), authenticated
+# with the secret name as associated data. Use a securely delivered key.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 128
+
+rules:
+  - endpoint: { type: exact, value: api.example.com }
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+secrets_provider:
+  - provider:
+      file:
+        path: /etc/lightrail/secrets.enc.json
+        key_env: LIGHTRAIL_FILE_KEY
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: api.example.com }
+        ref: "file://api-token"
+        inject:
+          header: Authorization
+          prefix: "Bearer "

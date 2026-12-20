@@ -1,0 +1,30 @@
+# HashiCorp Vault KV v2 example.
+# Kubernetes auth uses the pod service-account token and the configured role.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+
+rules:
+  - endpoint:
+      type: exact
+      value: api.example.com
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+secrets_provider:
+  - provider:
+      vault:
+        address: "https://vault.example.com"
+        auth:
+          method: kubernetes
+          role: lightrail
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: api.example.com }
+        # KV v2 API path and the key within its `data` object.
+        ref: "vault://secret/data/lightrail/api-token#value"
+        inject:
+          header: Authorization
+          prefix: "Bearer "

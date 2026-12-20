@@ -1,0 +1,616 @@
+// Package config defines Lightrail's configuration schema and loader.
+//
+// Configuration contains secret references only, never secret values.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/alserok/lightrail/internal/schema"
+	"gopkg.in/yaml.v3"
+)
+
+// Supported log levels.
+const (
+	LogLevelDebug = "debug"
+	LogLevelInfo  = "info"
+	LogLevelWarn  = "warn"
+	LogLevelError = "error"
+)
+
+// Baseline values applied to root fields and to every rule that omits them.
+const (
+	defaultPort                     = 15001
+	defaultMaxConcurrentConnections = 1024
+	defaultMark                     = 1337
+	defaultServiceName              = "lightrail"
+)
+
+var (
+	defaultUpstreamTimeout  = 30 * time.Second
+	defaultMaxRequestBytes  = int64(1 << 20)
+	defaultMaxResponseBytes = int64(8 << 20)
+)
+
+// Config is the root Lightrail configuration document.
+type Config struct {
+	Port            int               `yaml:"port"`
+	LogLevel        string            `yaml:"log_level"`
+	Throughput      Throughput        `yaml:"throughput"`
+	Rules           []Rule            `yaml:"rules"`
+	SecretsProvider []SecretsProvider `yaml:"secrets_provider"`
+	Tracing         *TracingProvider  `yaml:"tracing"`
+}
+
+// Throughput bounds how many connections the data plane handles concurrently.
+type Throughput struct {
+	MaxConcurrentConnections int `yaml:"max_concurrent_connections"`
+}
+
+// Rule binds an endpoint match to traffic, secret, and tracing behavior.
+type Rule struct {
+	Endpoint Endpoint     `yaml:"endpoint"`
+	Rule     *TrafficRule `yaml:"rule"`
+}
+
+// Endpoint selects the egress requests a rule applies to.
+type Endpoint struct {
+	Type  *string `yaml:"type"` // exact, regexp, wildcard; nil means exact
+	Value string  `yaml:"value"`
+}
+
+// TrafficRule configures transparent interception and request limits.
+type TrafficRule struct {
+	RedirectPort     int      `yaml:"redirect_port"`
+	Mark             int      `yaml:"mark"`
+	MITMHosts        []string `yaml:"mitm_hosts,omitempty"`
+	MITMCACert       string   `yaml:"mitm_ca_cert,omitempty"`
+	MITMCACKey       string   `yaml:"mitm_ca_key,omitempty"`
+	ExcludeCIDRs     []string `yaml:"exclude_cidrs,omitempty"`
+	UpstreamTimeout  Duration `yaml:"upstream_timeout"`
+	MaxRequestBytes  int64    `yaml:"max_request_bytes"`
+	MaxResponseBytes int64    `yaml:"max_response_bytes"`
+	Schema           any      `yaml:"schema"`
+}
+
+// SecretsProvider configures secret providers and the bindings that inject values
+// into egress traffic.
+type SecretsProvider struct {
+	Provider Provider        `yaml:"provider"`
+	Bindings []SecretBinding `yaml:"bindings,omitempty"`
+}
+
+type Provider struct {
+	Vault      *VaultProvider      `yaml:"vault,omitempty"`
+	AWS        *AWSProvider        `yaml:"aws,omitempty"`
+	GCP        *GCPProvider        `yaml:"gcp,omitempty"`
+	Azure      *AzureProvider      `yaml:"azure,omitempty"`
+	Kubernetes *KubernetesProvider `yaml:"kubernetes,omitempty"`
+	File       *FileProvider       `yaml:"file,omitempty"`
+}
+
+// VaultProvider configures HashiCorp Vault.
+type VaultProvider struct {
+	Address   string    `yaml:"address"`
+	Namespace string    `yaml:"namespace,omitempty"`
+	Auth      VaultAuth `yaml:"auth"`
+}
+
+// VaultAuth selects a Vault authentication method.
+type VaultAuth struct {
+	Method   string `yaml:"method"`
+	Role     string `yaml:"role,omitempty"`
+	Mount    string `yaml:"mount,omitempty"`
+	TokenEnv string `yaml:"token_env,omitempty"`
+	// TokenFile provides a path to a Vault token file.
+	TokenFile string `yaml:"token_file,omitempty"`
+	// JWTEnv names an environment variable containing a JWT for the jwt auth method.
+	JWTEnv string `yaml:"jwt_env,omitempty"`
+}
+
+// AWSProvider configures AWS Secrets Manager.
+type AWSProvider struct {
+	Region   string `yaml:"region"`
+	Endpoint string `yaml:"endpoint,omitempty"`
+}
+
+// GCPProvider configures Google Secret Manager.
+type GCPProvider struct {
+	Project string `yaml:"project"`
+}
+
+// AzureProvider configures Azure Key Vault.
+type AzureProvider struct {
+	VaultURL string `yaml:"vault_url"`
+}
+
+// KubernetesProvider configures Kubernetes Secrets.
+type KubernetesProvider struct {
+	Namespace string `yaml:"namespace"`
+}
+
+// FileProvider configures the encrypted local secret file.
+type FileProvider struct {
+	Path    string `yaml:"path"`
+	KeyEnv  string `yaml:"key_env,omitempty"`
+	KeyFile string `yaml:"key_file,omitempty"`
+}
+
+// SecretBinding maps a secret reference to one injection target.
+type SecretBinding struct {
+	Name     string       `yaml:"name"`
+	Endpoint Endpoint     `yaml:"endpoint"`
+	Ref      string       `yaml:"ref"`
+	Inject   SecretInject `yaml:"inject"`
+	TTL      Duration     `yaml:"ttl,omitempty"`
+}
+
+// SecretInject selects exactly one place where a resolved secret is written.
+type SecretInject struct {
+	Header   string `yaml:"header,omitempty"`
+	Query    string `yaml:"query,omitempty"`
+	Body     string `yaml:"body,omitempty"`
+	Metadata string `yaml:"metadata,omitempty"`
+	Env      string `yaml:"env,omitempty"`
+	Prefix   string `yaml:"prefix,omitempty"`
+}
+
+// TracingProvider configures OpenTelemetry trace export.
+type TracingProvider struct {
+	ServiceName  string            `yaml:"service_name"`
+	OTLPEndpoint string            `yaml:"otlp_endpoint,omitempty"`
+	Insecure     bool              `yaml:"insecure,omitempty"`
+	Headers      map[string]string `yaml:"headers,omitempty"`
+	SampleRatio  float64           `yaml:"sample_ratio"`
+}
+
+// Duration is a YAML-friendly time.Duration that accepts strings such as
+// "5ms" and "30s".
+type Duration time.Duration
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
+		return errors.New(`duration must be a string such as "30s"`)
+	}
+	parsed, err := time.ParseDuration(node.Value)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", node.Value, err)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+// MarshalYAML implements yaml.Marshaler.
+func (d Duration) MarshalYAML() (any, error) {
+	return time.Duration(d).String(), nil
+}
+
+// Std returns the standard library duration.
+func (d Duration) Std() time.Duration {
+	return time.Duration(d)
+}
+
+// Default returns the production-safe baseline configuration. With no rules,
+// egress is denied by default.
+func Default() *Config {
+	return &Config{
+		Port:     defaultPort,
+		LogLevel: LogLevelInfo,
+		Throughput: Throughput{
+			MaxConcurrentConnections: defaultMaxConcurrentConnections,
+		},
+	}
+}
+
+// MustLoad loads configuration from path and panics on error.
+func MustLoad(path string) *Config {
+	cfg, err := Load(path)
+	if err != nil {
+		panic(err)
+	}
+	return cfg
+}
+
+// Load reads, parses, and validates a configuration file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse decodes and validates a configuration document. Fields that are absent
+// keep their Default value.
+func Parse(data []byte) (*Config, error) {
+	cfg := Default()
+
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("configuration is empty")
+		}
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("multiple YAML documents are not supported")
+		}
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+
+	cfg.normalize()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) normalize() {
+	for i := range c.Rules {
+		rule := &c.Rules[i]
+		if rule.Rule == nil {
+			rule.Rule = &TrafficRule{}
+		}
+
+		// An omitted redirect port follows the listener port.
+		if rule.Rule.RedirectPort == 0 {
+			rule.Rule.RedirectPort = c.Port
+		}
+		if rule.Rule.Mark == 0 {
+			rule.Rule.Mark = defaultMark
+		}
+		if rule.Rule.UpstreamTimeout == 0 {
+			rule.Rule.UpstreamTimeout = Duration(defaultUpstreamTimeout)
+		}
+		if rule.Rule.MaxRequestBytes == 0 {
+			rule.Rule.MaxRequestBytes = defaultMaxRequestBytes
+		}
+		if rule.Rule.MaxResponseBytes == 0 {
+			rule.Rule.MaxResponseBytes = defaultMaxResponseBytes
+		}
+	}
+}
+
+// ValidationError reports every problem found in one pass.
+type ValidationError struct {
+	Problems []string
+}
+
+// Error implements error.
+func (e *ValidationError) Error() string {
+	if len(e.Problems) == 0 {
+		return "invalid configuration"
+	}
+	return "invalid configuration:\n  - " + strings.Join(e.Problems, "\n  - ")
+}
+
+func (e *ValidationError) add(format string, args ...any) {
+	e.Problems = append(e.Problems, fmt.Sprintf(format, args...))
+}
+
+// Validate checks the configuration for internal consistency.
+func (c *Config) Validate() error {
+	v := &ValidationError{}
+
+	validatePort(v, "port", c.Port)
+	switch c.LogLevel {
+	case LogLevelDebug, LogLevelInfo, LogLevelWarn, LogLevelError:
+	default:
+		v.add("log_level must be debug, info, warn, or error")
+	}
+	if c.Throughput.MaxConcurrentConnections <= 0 {
+		v.add("throughput.max_concurrent_connections must be > 0")
+	}
+
+	for i := range c.Rules {
+		c.Rules[i].validate(v, i, c.Port)
+	}
+	for i := range c.SecretsProvider {
+		c.SecretsProvider[i].validate(v, fmt.Sprintf("secrets_provider[%d]", i))
+	}
+	if c.Tracing != nil {
+		c.Tracing.validate(v, "tracing")
+	}
+
+	if len(v.Problems) > 0 {
+		return v
+	}
+	return nil
+}
+
+func (r Rule) validate(v *ValidationError, index, listenerPort int) {
+	prefix := fmt.Sprintf("rules[%d]", index)
+	r.Endpoint.validate(v, prefix+".endpoint")
+
+	// TrafficRule validation (may be nil if no rule-level traffic config)
+	if r.Rule != nil {
+		tr := r.Rule
+		tr.validate(v, prefix+".rule", listenerPort)
+		if tr.Schema != nil {
+			if _, err := schema.Compile(tr.Schema); err != nil {
+				v.add("%s.rule.schema: %v", prefix, err)
+			}
+		}
+	}
+}
+
+func (e Endpoint) validate(v *ValidationError, prefix string) {
+	if strings.TrimSpace(e.Value) == "" {
+		v.add("%s.value is required", prefix)
+		return
+	}
+
+	kind := "exact"
+	if e.Type != nil && strings.TrimSpace(*e.Type) != "" {
+		kind = strings.ToLower(strings.TrimSpace(*e.Type))
+	}
+
+	switch kind {
+	case "exact":
+		if strings.Contains(e.Value, "*") {
+			v.add("%s.value contains a wildcard but type is exact", prefix)
+		}
+	case "wildcard":
+		// Any non-empty wildcard is accepted; a bare "*" is an explicit catch-all.
+	case "regexp":
+		if _, err := regexp.Compile(e.Value); err != nil {
+			v.add("%s.value is not a valid regular expression: %v", prefix, err)
+		}
+	default:
+		v.add("%s.type must be exact, regexp, or wildcard", prefix)
+	}
+}
+
+func (r TrafficRule) validate(v *ValidationError, prefix string, listenerPort int) {
+	validatePort(v, prefix+".redirect_port", r.RedirectPort)
+	if r.RedirectPort != listenerPort {
+		v.add("%s.redirect_port %d must match port %d", prefix, r.RedirectPort, listenerPort)
+	}
+	if r.Mark < 1 || r.Mark > math.MaxInt32 {
+		v.add("%s.mark must be between 1 and %d", prefix, math.MaxInt32)
+	}
+	for i, cidr := range r.ExcludeCIDRs {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			v.add("%s.exclude_cidrs[%d] %q is not a valid CIDR", prefix, i, cidr)
+		}
+	}
+	if len(r.MITMHosts) > 0 {
+		if strings.TrimSpace(r.MITMCACert) == "" {
+			v.add("%s.mitm_ca_cert is required when mitm_hosts is configured", prefix)
+		}
+		if strings.TrimSpace(r.MITMCACKey) == "" {
+			v.add("%s.mitm_ca_key is required when mitm_hosts is configured", prefix)
+		}
+	}
+	for i, host := range r.MITMHosts {
+		host = strings.TrimSpace(host)
+		switch {
+		case host == "":
+			v.add("%s.mitm_hosts[%d] is empty", prefix, i)
+		case strings.ContainsAny(host, " \t/"):
+			v.add("%s.mitm_hosts[%d] %q must be a hostname or wildcard", prefix, i, host)
+		case host == "*" || strings.Contains(host, "*.*"):
+			v.add("%s.mitm_hosts[%d] %q is too broad", prefix, i, host)
+		}
+	}
+	if r.UpstreamTimeout <= 0 {
+		v.add("%s.upstream_timeout must be > 0", prefix)
+	}
+	if r.MaxRequestBytes <= 0 {
+		v.add("%s.max_request_bytes must be > 0", prefix)
+	}
+	if r.MaxResponseBytes <= 0 {
+		v.add("%s.max_response_bytes must be > 0", prefix)
+	}
+}
+
+func (r SecretsProvider) validate(v *ValidationError, prefix string) {
+	p := r.Provider
+	providerCount := 0
+	for _, configured := range []bool{p.Vault != nil, p.AWS != nil, p.GCP != nil, p.Azure != nil, p.Kubernetes != nil, p.File != nil} {
+		if configured {
+			providerCount++
+		}
+	}
+	if providerCount > 1 {
+		v.add("%s.provider must configure at most one backend", prefix)
+	}
+
+	if p.Vault != nil {
+		validateHTTPURL(v, prefix+".providers.vault.address", p.Vault.Address)
+		switch p.Vault.Auth.Method {
+		case "kubernetes", "approle", "jwt", "token":
+		default:
+			v.add("%s.providers.vault.auth.method must be kubernetes, approle, jwt, or token", prefix)
+		}
+		if p.Vault.Auth.Method != "" && p.Vault.Auth.Method != "token" && strings.TrimSpace(p.Vault.Auth.Role) == "" {
+			v.add("%s.providers.vault.auth.role is required for %s authentication", prefix, p.Vault.Auth.Method)
+		}
+		if p.Vault.Auth.Method == "jwt" && p.Vault.Auth.JWTEnv == "" {
+			v.add("%s.providers.vault.auth.jwt_env is required for jwt authentication", prefix)
+		}
+		if p.Vault.Auth.TokenEnv != "" && p.Vault.Auth.TokenFile != "" {
+			v.add("%s.providers.vault.auth must set only one of token_env or token_file", prefix)
+		}
+	}
+	if p.AWS != nil {
+		if strings.TrimSpace(p.AWS.Region) == "" {
+			v.add("%s.providers.aws.region is required", prefix)
+		}
+		if p.AWS.Endpoint != "" {
+			validateHTTPURL(v, prefix+".providers.aws.endpoint", p.AWS.Endpoint)
+		}
+	}
+	if p.GCP != nil && strings.TrimSpace(p.GCP.Project) == "" {
+		v.add("%s.providers.gcp.project is required", prefix)
+	}
+	if p.Azure != nil {
+		validateHTTPURL(v, prefix+".providers.azure.vault_url", p.Azure.VaultURL)
+		if p.Azure.VaultURL != "" && !strings.HasPrefix(p.Azure.VaultURL, "https://") {
+			v.add("%s.providers.azure.vault_url must use https", prefix)
+		}
+	}
+	if p.Kubernetes != nil && strings.TrimSpace(p.Kubernetes.Namespace) == "" {
+		v.add("%s.providers.kubernetes.namespace is required", prefix)
+	}
+	if p.File != nil {
+		if strings.TrimSpace(p.File.Path) == "" {
+			v.add("%s.providers.file.path is required", prefix)
+		}
+		if strings.TrimSpace(p.File.KeyEnv) == "" && strings.TrimSpace(p.File.KeyFile) == "" {
+			v.add("%s.providers.file requires key_env or key_file", prefix)
+		}
+	}
+
+	seen := make(map[string]struct{}, len(r.Bindings))
+	for i, b := range r.Bindings {
+		bindingPrefix := fmt.Sprintf("%s.bindings[%d]", prefix, i)
+
+		if strings.TrimSpace(b.Name) == "" {
+			v.add("%s.name is required", bindingPrefix)
+		}
+		b.Endpoint.validate(v, bindingPrefix+".endpoint")
+		if _, ok := seen[b.Name]; ok && b.Name != "" {
+			v.add("%s.name %q is duplicated", bindingPrefix, b.Name)
+		}
+		seen[b.Name] = struct{}{}
+
+		if strings.TrimSpace(b.Ref) == "" {
+			v.add("%s.ref is required", bindingPrefix)
+		} else {
+			scheme := refScheme(b.Ref)
+			switch scheme {
+			case "vault", "aws-sm", "gcp-sm", "azure-kv", "k8s", "file", "env":
+				if scheme != "env" && !r.hasProvider(scheme) {
+					v.add("%s.ref uses %s but that provider is not configured", bindingPrefix, scheme)
+				}
+			default:
+				v.add("%s.ref uses unsupported scheme %q", bindingPrefix, scheme)
+			}
+		}
+
+		targets := 0
+		for _, value := range []string{b.Inject.Header, b.Inject.Query, b.Inject.Body, b.Inject.Metadata, b.Inject.Env} {
+			if strings.TrimSpace(value) != "" {
+				targets++
+			}
+		}
+		if targets != 1 {
+			v.add("%s.inject must set exactly one of header, query, body, metadata, env", bindingPrefix)
+		}
+		if b.Inject.Env != "" || b.Inject.Metadata != "" {
+			v.add("%s.inject.env and inject.metadata are unsupported for outbound HTTP", bindingPrefix)
+		}
+		if b.Inject.Body != "" {
+			for _, part := range strings.Split(b.Inject.Body, ".") {
+				if part == "" || strings.ContainsAny(part, "[]") {
+					v.add("%s.inject.body must be a dotted JSON object path", bindingPrefix)
+					break
+				}
+			}
+		}
+		if b.TTL < 0 {
+			v.add("%s.ttl must be >= 0", bindingPrefix)
+		}
+	}
+}
+
+func (r SecretsProvider) hasProvider(scheme string) bool {
+	switch scheme {
+	case "vault":
+		return r.Provider.Vault != nil
+	case "aws-sm":
+		return r.Provider.AWS != nil
+	case "gcp-sm":
+		return r.Provider.GCP != nil
+	case "azure-kv":
+		return r.Provider.Azure != nil
+	case "k8s":
+		return r.Provider.Kubernetes != nil
+	case "file":
+		return r.Provider.File != nil
+	case "env":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r TracingProvider) validate(v *ValidationError, prefix string) {
+	if strings.TrimSpace(r.ServiceName) == "" {
+		v.add("%s.service_name is required", prefix)
+	}
+	if r.OTLPEndpoint != "" {
+		validateEndpoint(v, prefix+".otlp_endpoint", r.OTLPEndpoint)
+	}
+	if math.IsNaN(r.SampleRatio) || math.IsInf(r.SampleRatio, 0) ||
+		r.SampleRatio < 0 || r.SampleRatio > 1 {
+		v.add("%s.sample_ratio must be between 0 and 1", prefix)
+	}
+	for key := range r.Headers {
+		if strings.TrimSpace(key) == "" {
+			v.add("%s.headers contains an empty key", prefix)
+		}
+	}
+}
+
+func validatePort(v *ValidationError, field string, port int) {
+	if port < 1 || port > 65535 {
+		v.add("%s must be between 1 and 65535", field)
+	}
+}
+
+func validateHTTPURL(v *ValidationError, field, value string) {
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		v.add("%s must be an absolute URL", field)
+		return
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		v.add("%s must use http or https", field)
+	}
+}
+
+func validateEndpoint(v *ValidationError, field, value string) {
+	if strings.Contains(value, "://") {
+		validateHTTPURL(v, field, value)
+		return
+	}
+	_, port, err := net.SplitHostPort(value)
+	if err != nil {
+		v.add("%s must be a host:port address", field)
+		return
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		v.add("%s has an invalid port %q", field, port)
+	}
+}
+
+func refScheme(ref string) string {
+	u, err := url.Parse(ref)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme
+}

@@ -1,0 +1,33 @@
+# AWS Secrets Manager example.
+# Grant the pod/sidecar IAM role permission to read the referenced secret.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+
+rules:
+  - endpoint:
+      type: exact
+      value: api.example.com
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+      schema:
+        type: object
+        required: [message]
+        properties:
+          message:
+            type: string
+
+secrets_provider:
+  - provider:
+      aws:
+        region: us-east-1
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: api.example.com }
+        # SecretId may be the secret name or ARN. Never put its value here.
+        ref: "aws-sm://production/api-token"
+        inject:
+          header: Authorization
+          prefix: "Bearer "

@@ -1,0 +1,27 @@
+# Google Secret Manager example.
+# Use workload identity / Application Default Credentials.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+
+rules:
+  - endpoint:
+      type: exact
+      value: api.example.com
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+secrets_provider:
+  - provider:
+      gcp:
+        project: lightrail-demo
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: api.example.com }
+        # Resource name expected by Secret Manager AccessSecretVersion.
+        ref: "gcp-sm://projects/lightrail-demo/secrets/api-token/versions/latest"
+        inject:
+          header: Authorization
+          prefix: "Bearer "

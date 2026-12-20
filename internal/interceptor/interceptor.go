@@ -1,0 +1,593 @@
+// Package interceptor implements the transparent TCP egress data path.
+package interceptor
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"crypto/tls"
+
+	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/interceptor/remote"
+	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
+	"github.com/alserok/lightrail/internal/logger"
+	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
+	"github.com/alserok/lightrail/internal/providers/tracing/otel"
+	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/workerpool"
+	"go.opentelemetry.io/otel/attribute"
+)
+
+const (
+	peekTimeout  = 10 * time.Second
+	readBufSize  = 64 * 1024
+	maxTLSRecord = 64 * 1024
+)
+
+// Interceptor accepts redirected egress connections.
+type Interceptor interface {
+	Run(ctx context.Context) error
+}
+
+// NewInterceptor builds an interceptor and compiles the configured rules.
+func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, error) {
+	v, err := validator.NewValidator(ctx, cfg.Rules)
+	if err != nil {
+		return nil, fmt.Errorf("build validator: %w", err)
+	}
+
+	maxConns := max(1, cfg.Throughput.MaxConcurrentConnections)
+
+	mitmTerminators := make(map[int]*interceptortls.MITMTerminator)
+	for i, rule := range cfg.Rules {
+		traffic := rule.Rule
+		if traffic == nil {
+			continue
+		}
+		if len(traffic.MITMHosts) == 0 {
+			continue
+		}
+		terminator, err := interceptortls.NewMITMTerminator(traffic.MITMCACert, traffic.MITMCACKey)
+		if err != nil {
+			return nil, fmt.Errorf("rules[%d].mitm: %w", i, err)
+		}
+		mitmTerminators[i] = terminator
+	}
+
+	return &interceptor{
+		l:                        logger.UnwrapContext(ctx),
+		port:                     cfg.Port,
+		maxConcurrentConnections: maxConns,
+		connectionPool:           workerpool.New(ctx, maxConns),
+		handlerPool:              workerpool.New(ctx, maxConns*2),
+		validator:                v,
+		mitmTerminators:          mitmTerminators,
+	}, nil
+}
+
+type interceptor struct {
+	l logger.Logger
+
+	port                     int
+	maxConcurrentConnections int
+
+	// connectionPool bounds how many connections are handled at once.
+	connectionPool workerpool.Pool
+	// handlerPool runs the two copy directions of a proxied connection.
+	handlerPool workerpool.Pool
+
+	validator      validator.Validator
+	secretResolver *secretproviders.Resolver
+
+	// mitmTerminators maps a rule index to its TLS MITM terminator, when the
+	// rule configures mitm_hosts with a CA certificate/key.
+	mitmTerminators map[int]*interceptortls.MITMTerminator
+}
+
+// SetSecretResolver attaches the configured secret resolver to the interceptor.
+func (i *interceptor) SetSecretResolver(resolver *secretproviders.Resolver) {
+	i.secretResolver = resolver
+}
+
+// Run accepts connections until ctx is cancelled.
+func (i *interceptor) Run(ctx context.Context) error {
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", i.port))
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	// Unblock Accept when the process is shutting down.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = listener.Close()
+		case <-stop:
+		}
+	}()
+
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			i.l.Warn("accept failed", "error", err)
+			continue
+		}
+
+		i.l.Info("accepted connection", "remote", client.RemoteAddr())
+
+		// Add enqueues without waiting, so the accept loop keeps serving while
+		// connectionPool workers handle connections concurrently. The span must
+		// live inside the task: it ends when the connection finishes.
+		err = i.connectionPool.Add(ctx, func() error {
+			spanCtx, span := otel.Tracer.Start(ctx, "lightrail.proxy")
+			defer span.End()
+			span.SetAttributes(attribute.String("network.peer.address", client.RemoteAddr().String()))
+
+			if err := i.handleConnection(spanCtx, client); err != nil {
+				span.RecordError(err)
+				i.l.Debug("connection closed", "error", err)
+			}
+			return nil
+		})
+		if err != nil {
+			_ = client.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			i.l.Warn("reject connection", "error", err)
+		}
+	}
+}
+
+func (i *interceptor) handleConnection(
+	ctx context.Context,
+	client net.Conn,
+) error {
+	defer client.Close()
+
+	tcpClient, ok := client.(*net.TCPConn)
+	if !ok {
+		return errors.New("connection is not TCP")
+	}
+
+	destination, err := remote.GetOriginalDestination(tcpClient)
+	if err != nil {
+		return fmt.Errorf("get original destination: %w", err)
+	}
+
+	if err = client.SetReadDeadline(time.Now().Add(peekTimeout)); err != nil {
+		return fmt.Errorf("set peek deadline: %w", err)
+	}
+
+	reader := bufio.NewReaderSize(client, readBufSize)
+
+	prefix, err := peekPrefix(reader)
+	if err != nil {
+		return fmt.Errorf("peek protocol: %w", err)
+	}
+
+	// The peek deadline must not constrain the rest
+	// of the connection lifetime.
+	if err = client.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear peek deadline: %w", err)
+	}
+
+	switch {
+	case isTLSHello(prefix):
+		return i.handleTLS(
+			ctx, client, reader, destination, prefix,
+		)
+
+	case isHTTP(prefix):
+		return i.handleHTTP(
+			ctx, client, reader, destination,
+		)
+
+	default:
+		return i.handleRaw(
+			ctx, client, reader, destination,
+		)
+	}
+}
+
+func (i *interceptor) handleTLS(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string, prefix []byte) error {
+	host, port := splitDestination(destination)
+	if sni, ok := interceptortls.ParseClientHelloSNI(prefix); ok {
+		host = sni
+	}
+
+	match, err := i.validator.Match(ctx, validator.Request{
+		Host: host,
+		Port: port,
+		TLS:  true,
+	})
+	if err != nil {
+		return err
+	}
+
+	// If this host is configured for TLS MITM, terminate TLS, inspect the
+	// HTTP request, apply secrets/schema validation, and re-encrypt upstream.
+	if len(match.Traffic.MITMHosts) > 0 && i.isMITMHost(match, host) {
+		return i.handleTLSTMITM(ctx, client, reader, destination, match, prefix)
+	}
+
+	if match.HasSchema {
+		return fmt.Errorf("%w for host %q", validator.ErrTLSNotIntercepted, host)
+	}
+	if i.secretResolver != nil && i.secretResolver.HasBindingsForHost(host) {
+		return fmt.Errorf("TLS secret injection is unsupported without TLS interception for host %q", host)
+	}
+
+	return i.passthrough(ctx, client, reader, destination, match.Traffic.UpstreamTimeout.Std())
+}
+
+// isMITMHost reports whether host matches any entry in the matched rule's
+// mitm_hosts list (exact or wildcard match).
+func (i *interceptor) isMITMHost(match *validator.SelectedRule, host string) bool {
+	for _, pattern := range match.Traffic.MITMHosts {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		if strings.EqualFold(pattern, host) {
+			return true
+		}
+		if strings.Contains(pattern, "*") && wildcardMatch(pattern, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *interceptor) handleRaw(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string) error {
+	host, port := splitDestination(destination)
+
+	match, err := i.validator.Match(ctx, validator.Request{Host: host, Port: port})
+	if err != nil {
+		return err
+	}
+	if match.HasSchema {
+		return fmt.Errorf("%w for host %q: egress is not HTTP", validator.ErrUnsupportedProtocol, host)
+	}
+
+	return i.passthrough(ctx, client, reader, destination, match.Traffic.UpstreamTimeout.Std())
+}
+
+func (i *interceptor) handleHTTP(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string) error {
+	req, err := http.ReadRequest(reader)
+	if err != nil {
+		writeJSONError(client, http.StatusBadRequest, "invalid_request", "malformed HTTP request")
+		return fmt.Errorf("read HTTP request: %w", err)
+	}
+	defer req.Body.Close()
+
+	host, port := splitHostPort(req.Host)
+	if host == "" {
+		host, port = splitHostPort(req.URL.Host)
+	}
+	if host == "" {
+		host, port = splitDestination(destination)
+	} else if port == "" {
+		_, port = splitDestination(destination)
+	}
+
+	match, err := i.validator.Match(ctx, validator.Request{Host: host, Port: port})
+	if err != nil {
+		writeJSONError(client, http.StatusForbidden, "egress_denied", "egress is not allowed for this endpoint")
+		return err
+	}
+
+	return i.forwardHTTP(ctx, client, req, host, destination, match, false)
+}
+
+// handleTLSTMITM terminates TLS for a host configured in mitm_hosts, inspects
+// the HTTP request, applies secret injection and schema validation, then
+// re-encrypts and forwards to the upstream.
+func (i *interceptor) handleTLSTMITM(
+	ctx context.Context,
+	client net.Conn,
+	reader *bufio.Reader,
+	destination string,
+	match *validator.SelectedRule,
+	prefix []byte,
+) error {
+	host, _ := splitDestination(destination)
+
+	terminator, ok := i.mitmTerminators[match.Index]
+	if !ok {
+		return fmt.Errorf("no MITM terminator configured for rule %d", match.Index)
+	}
+
+	cert, err := terminator.GetCertificate(host)
+	if err != nil {
+		return fmt.Errorf("generate MITM certificate for %q: %w", host, err)
+	}
+
+	// The ClientHello was already peeked by bufio. Prepend those bytes so the
+	// TLS handshake can consume them from the underlying connection.
+	tlsConn := tls.Server(interceptortls.NewPeekedConn(client, prefix), &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return cert, nil
+		},
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("TLS handshake: %w", err)
+	}
+	defer tlsConn.Close()
+
+	tlsReader := bufio.NewReaderSize(tlsConn, readBufSize)
+	req, err := http.ReadRequest(tlsReader)
+	if err != nil {
+		writeJSONError(tlsConn, http.StatusBadRequest, "invalid_request", "malformed HTTP request")
+		return fmt.Errorf("read HTTP request over TLS: %w", err)
+	}
+	defer req.Body.Close()
+
+	mitmHost, _ := splitHostPort(req.Host)
+	if mitmHost == "" {
+		mitmHost = host
+	}
+
+	return i.forwardHTTP(ctx, tlsConn, req, mitmHost, destination, match, true)
+}
+
+// forwardHTTP applies secret injection, schema validation, and upstream
+// forwarding for an already-parsed HTTP request. tlsUpstream indicates whether
+// the upstream connection should use TLS (true for MITM-intercepted HTTPS).
+func (i *interceptor) forwardHTTP(
+	ctx context.Context,
+	client net.Conn,
+	req *http.Request,
+	host string,
+	destination string,
+	match *validator.SelectedRule,
+	tlsUpstream bool,
+) error {
+	traffic := match.Traffic
+
+	maxBody := traffic.MaxRequestBytes
+	if maxBody <= 0 {
+		maxBody = 1 << 20
+	}
+	if req.ContentLength > maxBody {
+		writeJSONError(client, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds max_request_bytes")
+		return errors.New("request body exceeds max_request_bytes")
+	}
+
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue") {
+		if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+			return fmt.Errorf("write 100-continue: %w", err)
+		}
+	}
+
+	body, err := readLimited(req.Body, maxBody)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSONError(client, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds max_request_bytes")
+		} else {
+			writeJSONError(client, http.StatusBadRequest, "invalid_request", "failed to read request body")
+		}
+		return err
+	}
+
+	if i.secretResolver != nil {
+		headers := make(map[string][]string, len(req.Header))
+		for key, values := range req.Header {
+			headers[key] = append([]string(nil), values...)
+		}
+		headers, body, err = i.secretResolver.Inject(ctx, host, req.URL, headers, body)
+		if err != nil {
+			writeJSONError(client, http.StatusBadGateway, "secret_resolution_failed", "failed to prepare outbound request credentials")
+			return fmt.Errorf("resolve outbound request secrets: %w", err)
+		}
+		req.Header = make(http.Header, len(headers))
+		for key, values := range headers {
+			req.Header[key] = values
+		}
+	}
+	if match.HasSchema {
+		if err := i.validator.Validate(ctx, match, validator.Request{
+			Host: host,
+			Port: "",
+			Body: body,
+		}); err != nil {
+			i.l.Warn("schema validation failed", "host", host, "rule", match.Index, "error", err)
+			writeJSONError(client, http.StatusForbidden, "schema_validation_failed", "request body does not match the endpoint schema")
+			return err
+		}
+	}
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	req.TransferEncoding = nil
+	req.Header.Del("Transfer-Encoding")
+	req.Header.Del("Expect")
+	req.RequestURI = ""
+	req.Close = true
+	req.Header.Set("Connection", "close")
+
+	timeout := traffic.UpstreamTimeout.Std()
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var upstream net.Conn
+	if tlsUpstream {
+		rawConn, dialErr := (&net.Dialer{}).DialContext(dialCtx, "tcp", destination)
+		if dialErr != nil {
+			writeJSONError(client, http.StatusBadGateway, "upstream_unreachable", "failed to connect to upstream")
+			return fmt.Errorf("dial upstream %s: %w", destination, dialErr)
+		}
+		upstream = tls.Client(rawConn, &tls.Config{InsecureSkipVerify: true})
+	} else {
+		var dialErr error
+		upstream, dialErr = (&net.Dialer{}).DialContext(dialCtx, "tcp", destination)
+		if dialErr != nil {
+			writeJSONError(client, http.StatusBadGateway, "upstream_unreachable", "failed to connect to upstream")
+			return fmt.Errorf("dial upstream %s: %w", destination, dialErr)
+		}
+	}
+	defer upstream.Close()
+
+	if err = req.Write(upstream); err != nil {
+		writeJSONError(client, http.StatusBadGateway, "upstream_write_failed", "failed to send request upstream")
+		return fmt.Errorf("write upstream request: %w", err)
+	}
+
+	if err = client.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear client deadline: %w", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReaderSize(upstream, readBufSize), req)
+	if err != nil {
+		writeJSONError(client, http.StatusBadGateway, "upstream_response_failed", "failed to read upstream response")
+		return fmt.Errorf("read upstream response: %w", err)
+	}
+	defer resp.Body.Close()
+
+	maxResp := traffic.MaxResponseBytes
+	if maxResp <= 0 {
+		maxResp = 8 << 20
+	}
+
+	respBody, err := readLimited(resp.Body, maxResp)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSONError(client, http.StatusBadGateway, "upstream", "response body exceeds max_response_bytes")
+		} else {
+			writeJSONError(client, http.StatusBadGateway, "upstream_response_failed", "failed to read upstream response")
+		}
+		return err
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+	resp.ContentLength = int64(len(respBody))
+	resp.Header.Del("Transfer-Encoding")
+	resp.Header.Del("Content-Length")
+	resp.Close = true
+
+	if err = resp.Write(client); err != nil {
+		return fmt.Errorf("write client response: %w", err)
+	}
+
+	return nil
+}
+
+func (i *interceptor) passthrough(
+	ctx context.Context,
+	client net.Conn,
+	reader *bufio.Reader,
+	destination string,
+	timeout time.Duration,
+) error {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	upstream, err := (&net.Dialer{}).DialContext(
+		dialCtx,
+		"tcp",
+		destination,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"dial upstream %s: %w",
+			destination,
+			err,
+		)
+	}
+	defer upstream.Close()
+
+	if err = client.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear client deadline: %w", err)
+	}
+
+	if err = i.relay(ctx, client, upstream, reader); err != nil {
+		return fmt.Errorf("relay %s: %w", destination, err)
+	}
+
+	return nil
+}
+
+// relay copies both directions concurrently on handlerPool workers and waits
+// for both to finish. handlerPool is sized at two workers per connection slot,
+// so both directions of every admitted connection can always run.
+func (i *interceptor) relay(
+	ctx context.Context,
+	client net.Conn,
+	upstream net.Conn,
+	reader io.Reader,
+) error {
+	results := make(chan error, 2)
+
+	copyDirection := func(dst net.Conn, src io.Reader) {
+		_, err := io.Copy(dst, src)
+
+		if tcp, ok := dst.(*net.TCPConn); ok {
+			if closeErr := tcp.CloseWrite(); err == nil {
+				// CloseWrite is best-effort here.
+				_ = closeErr
+			}
+		}
+
+		results <- err
+	}
+
+	directions := []struct {
+		dst net.Conn
+		src io.Reader
+	}{
+		{upstream, reader}, // client -> upstream
+		{client, upstream}, // upstream -> client
+	}
+
+	for _, dir := range directions {
+		if err := i.handlerPool.Add(ctx, func() error {
+			copyDirection(dir.dst, dir.src)
+			return nil
+		}); err != nil {
+			// The task never ran; report it as a finished direction so the
+			// wait loop below still observes two results.
+			results <- err
+		}
+	}
+
+	completed := 0
+
+	for completed < 2 {
+		select {
+		case <-ctx.Done():
+			_ = client.Close()
+			_ = upstream.Close()
+			return ctx.Err()
+
+		case err := <-results:
+			if err != nil {
+				_ = client.Close()
+				_ = upstream.Close()
+				return fmt.Errorf("copy connection data: %w", err)
+			}
+
+			completed++
+		}
+	}
+
+	return nil
+}

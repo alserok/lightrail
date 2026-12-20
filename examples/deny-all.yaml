@@ -1,0 +1,7 @@
+# Safe starting point: no rules means no egress endpoint is allowed.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+rules: []
+secrets_provider: []

@@ -1,0 +1,22 @@
+# OpenTelemetry OTLP/gRPC tracing example.
+# Use insecure: true only for a trusted, plaintext collector endpoint.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 256
+rules:
+  - endpoint:
+      type: exact
+      value: api.example.com
+    rule:
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+secrets_provider: []
+
+tracing:
+  service_name: lightrail
+  otlp_endpoint: otel-collector.observability.svc:4317
+  insecure: true
+  sample_ratio: 0.1
+  headers: {}
