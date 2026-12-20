@@ -82,6 +82,7 @@ type TrafficRule struct {
 	UpstreamTimeout  Duration `yaml:"upstream_timeout"`
 	MaxRequestBytes  int64    `yaml:"max_request_bytes"`
 	MaxResponseBytes int64    `yaml:"max_response_bytes"`
+	CacheTTL         Duration `yaml:"cache_ttl,omitempty"`
 	Schema           any      `yaml:"schema"`
 }
 
@@ -422,6 +423,9 @@ func (r TrafficRule) validate(v *ValidationError, prefix string, listenerPort in
 	}
 	if r.MaxResponseBytes <= 0 {
 		v.add("%s.max_response_bytes must be > 0", prefix)
+	}
+	if r.CacheTTL < 0 {
+		v.add("%s.cache_ttl must be >= 0", prefix)
 	}
 }
 

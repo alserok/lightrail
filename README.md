@@ -41,12 +41,10 @@ Kubernetes Secrets, an encrypted local file, or environment variables.
 <a><img src="https://img.shields.io/github/go-mod/go-version/alserok/lightrail" alt="Go Version"></a>
 <a><img src="https://img.shields.io/github/license/alserok/lightrail" alt="License"></a>
 <a><img src="https://img.shields.io/codecov/c/github/alserok/lightrail?logo=codecov" alt="Code Coverage"></a>
-<a><img src="https://api.securityscorecards.dev/projects/github.com/alserok/lightrail/badge" alt="OpenSSF Scorecard"></a>
 <a><img src="https://img.shields.io/badge/security-govulncheck-blue" alt="Govulncheck"></a>
 <a><img src="https://img.shields.io/badge/container-Docker-2496ED?logo=docker" alt="Docker"></a>
 <a><img src="https://img.shields.io/badge/Kubernetes-sidecar-326CE5?logo=kubernetes" alt="Kubernetes"></a>
 <a><img src="https://img.shields.io/badge/observability-OpenTelemetry-000000?logo=opentelemetry" alt="OpenTelemetry"></a>
-<a><img src="https://img.shields.io/badge/config-YAML-CB171E?logo=yaml" alt="YAML"></a>
 <a><img src="https://img.shields.io/badge/protocol-HTTP%2F1.x-blue" alt="HTTP/1.x"></a>
 
 ## What works today

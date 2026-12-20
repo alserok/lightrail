@@ -32,6 +32,11 @@ const (
 	maxTLSRecord = 64 * 1024
 )
 
+// TODO:
+// 1. add masking
+// 2. finish caching
+// 3. add metrics
+
 // Interceptor accepts redirected egress connections.
 type Interceptor interface {
 	Run(ctx context.Context) error
@@ -70,6 +75,7 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 		handlerPool:              workerpool.New(ctx, maxConns*2),
 		validator:                v,
 		mitmTerminators:          mitmTerminators,
+		responseCache:            newResponseCache(),
 	}, nil
 }
 
@@ -90,6 +96,9 @@ type interceptor struct {
 	// mitmTerminators maps a rule index to its TLS MITM terminator, when the
 	// rule configures mitm_hosts with a CA certificate/key.
 	mitmTerminators map[int]*interceptortls.MITMTerminator
+
+	// responseCache caches upstream responses for rules that configure cache_ttl.
+	responseCache *responseCache
 }
 
 // SetSecretResolver attaches the configured secret resolver to the interceptor.
@@ -418,6 +427,23 @@ func (i *interceptor) forwardHTTP(
 	req.Close = true
 	req.Header.Set("Connection", "close")
 
+	// Check response cache before dialing upstream.
+	cacheTTL := traffic.CacheTTL.Std()
+	if cacheTTL > 0 && cacheableMethod(req.Method) {
+		key := cacheKey(req.Method, host, req.URL.Path, req.URL.RawQuery, body)
+		if cached, ok := i.responseCache.Get(key); ok {
+			cachedResp := cachedResponseToHTTP(cached, req)
+			cachedResp.Header.Del("Transfer-Encoding")
+			cachedResp.Header.Del("Content-Length")
+			cachedResp.ContentLength = int64(len(cached.body))
+			cachedResp.Close = true
+			if err := cachedResp.Write(client); err != nil {
+				return fmt.Errorf("write cached response: %w", err)
+			}
+			return nil
+		}
+	}
+
 	timeout := traffic.UpstreamTimeout.Std()
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -479,6 +505,17 @@ func (i *interceptor) forwardHTTP(
 	resp.Header.Del("Transfer-Encoding")
 	resp.Header.Del("Content-Length")
 	resp.Close = true
+
+	// Store successful response in cache if caching is enabled for this rule.
+	if cacheTTL > 0 && cacheableMethod(req.Method) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		key := cacheKey(req.Method, host, req.URL.Path, req.URL.RawQuery, body)
+		cached := cachedResponse{
+			statusCode: resp.StatusCode,
+			header:     resp.Header.Clone(),
+			body:       append([]byte(nil), respBody...),
+		}
+		i.responseCache.Set(key, cached, cacheTTL)
+	}
 
 	if err = resp.Write(client); err != nil {
 		return fmt.Errorf("write client response: %w", err)
