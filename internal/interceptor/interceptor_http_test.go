@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alserok/lightrail/internal/cache"
+	"github.com/alserok/lightrail/internal/cache/inmem"
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/logger"
+	"github.com/alserok/lightrail/internal/masking"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/schema/validator"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
@@ -25,13 +28,28 @@ func testInterceptor(t *testing.T, rules []config.Rule) *interceptor {
 		t.Fatalf("NewValidator() error = %v", err)
 	}
 	ctx := t.Context()
-	return &interceptor{
+
+	i := &interceptor{
 		l:                        logger.UnwrapContext(ctx),
 		maxConcurrentConnections: 4,
 		connectionPool:           workerpool.New(ctx, 4),
 		handlerPool:              workerpool.New(ctx, 8),
 		validator:                v,
+		cacheStore:               cache.NewStore(inmem.New()),
 	}
+
+	for idx, rule := range rules {
+		if rule.Rule == nil || len(rule.Rule.Masking) == 0 {
+			continue
+		}
+		m, err := masking.Compile(rule.Rule.Masking)
+		if err != nil {
+			t.Fatalf("masking.Compile(rules[%d]) error = %v", idx, err)
+		}
+		i.maskers.Store(idx, m)
+	}
+
+	return i
 }
 
 func endpointRule(kind, value string, schema map[string]any) config.Rule {

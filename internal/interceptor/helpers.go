@@ -3,6 +3,7 @@ package interceptor
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/alserok/lightrail/internal/masking"
 )
 
 func peekPrefix(reader *bufio.Reader) ([]byte, error) {
@@ -81,6 +84,26 @@ func readLimited(r io.Reader, max int64) ([]byte, error) {
 	return body, nil
 }
 
+// readGzipLimited decompresses body, refusing to return more than maxBytes so
+// a small compressed payload cannot expand past the configured response limit.
+func readGzipLimited(body []byte, maxBytes int64) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("open gzip response body: %w", err)
+	}
+	defer zr.Close()
+
+	decoded, err := readLimited(zr, maxBytes)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("decompress gzip response body: %w", err)
+	}
+
+	return decoded, nil
+}
+
 func writeJSONError(w io.Writer, status int, code, message string) {
 	body := fmt.Sprintf("{\"error\":{\"code\":%q,\"message\":%q}}\n", code, message)
 	_, _ = fmt.Fprintf(
@@ -116,4 +139,53 @@ func wildcardMatch(pattern, host string) bool {
 	}
 
 	return strings.HasSuffix(host, parts[len(parts)-1])
+}
+
+// maskUpstreamResponse applies response masking to an already-read upstream
+// response body. Compressed bodies are decompressed first so masking operates
+// on plaintext, and Content-Encoding is stripped because the body is then
+// forwarded uncompressed. An encoding that cannot be decoded fails closed
+// rather than forwarding an unmasked body.
+func maskUpstreamResponse(masker *masking.RuleMasker, resp *http.Response, body []byte, maxBytes int64) ([]byte, error) {
+	// Header-only masking, or an empty body: the payload is never inspected or
+	// modified, so a compressed response is forwarded untouched.
+	if len(body) == 0 || !masker.HasResponseBodyMasking() {
+		_, err := masker.MaskResponse(resp.Header, nil)
+		return body, err
+	}
+
+	var (
+		encoding = strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+		plain    = body
+
+		decompressed bool
+	)
+
+	switch {
+	case encoding == "" || strings.EqualFold(encoding, "identity"):
+		// Body is already plaintext.
+
+	case strings.EqualFold(encoding, "gzip"):
+		decoded, err := readGzipLimited(body, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		plain = decoded
+		decompressed = true
+		// The delivered body is plaintext, so drop the encoding header.
+		resp.Header.Del("Content-Encoding")
+
+	default:
+		return nil, fmt.Errorf("response masking does not support Content-Encoding %q", encoding)
+	}
+
+	masked, err := masker.MaskResponse(resp.Header, plain)
+	if err != nil {
+		return nil, err
+	}
+	if decompressed || !bytes.Equal(masked, plain) {
+		// The upstream checksum no longer describes the delivered body.
+		resp.Header.Del("Content-MD5")
+	}
+	return masked, nil
 }

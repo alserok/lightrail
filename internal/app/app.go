@@ -58,6 +58,12 @@ func MustStart(cfg *config.Config) {
 	if err != nil {
 		panic(err)
 	}
+	defer func() {
+		if err = intr.Close(); err != nil {
+			l.Error("close interceptor", "error", err)
+		}
+	}()
+
 	intr.SetSecretResolver(secretRegistry.Resolver())
 
 	l.Info("starting lightrail sidecar", "port", cfg.Port)

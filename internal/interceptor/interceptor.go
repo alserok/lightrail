@@ -11,14 +11,17 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"crypto/tls"
 
+	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/interceptor/remote"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
 	"github.com/alserok/lightrail/internal/logger"
+	"github.com/alserok/lightrail/internal/masking"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/providers/tracing/otel"
 	"github.com/alserok/lightrail/internal/schema/validator"
@@ -32,10 +35,19 @@ const (
 	maxTLSRecord = 64 * 1024
 )
 
+var (
+	// ErrTLSNotMasked means a rule requires masking, but the TLS traffic is
+	// not intercepted, so the encrypted payload cannot be masked.
+	ErrTLSNotMasked = errors.New("TLS request cannot be masked")
+	// ErrMaskingUnsupportedProtocol means a rule requires masking, but the
+	// traffic cannot be parsed as HTTP.
+	ErrMaskingUnsupportedProtocol = errors.New("traffic cannot be masked")
+)
+
 // TODO:
-// 1. add masking
-// 2. finish caching
-// 3. add metrics
+// 1. add metrics
+// 2. support databases, queues, grpc etc.
+// 3. kv aware routing?
 
 // Interceptor accepts redirected egress connections.
 type Interceptor interface {
@@ -51,32 +63,44 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 
 	maxConns := max(1, cfg.Throughput.MaxConcurrentConnections)
 
-	mitmTerminators := make(map[int]*interceptortls.MITMTerminator)
-	for i, rule := range cfg.Rules {
-		traffic := rule.Rule
-		if traffic == nil {
-			continue
-		}
-		if len(traffic.MITMHosts) == 0 {
-			continue
-		}
-		terminator, err := interceptortls.NewMITMTerminator(traffic.MITMCACert, traffic.MITMCACKey)
-		if err != nil {
-			return nil, fmt.Errorf("rules[%d].mitm: %w", i, err)
-		}
-		mitmTerminators[i] = terminator
-	}
-
-	return &interceptor{
+	i := &interceptor{
 		l:                        logger.UnwrapContext(ctx),
 		port:                     cfg.Port,
 		maxConcurrentConnections: maxConns,
 		connectionPool:           workerpool.New(ctx, maxConns),
 		handlerPool:              workerpool.New(ctx, maxConns*2),
 		validator:                v,
-		mitmTerminators:          mitmTerminators,
-		responseCache:            newResponseCache(),
-	}, nil
+	}
+
+	for idx, rule := range cfg.Rules {
+		traffic := rule.Rule
+
+		if traffic != nil && len(traffic.MITMHosts) > 0 {
+			terminator, err := interceptortls.NewMITMTerminator(traffic.MITMCACert, traffic.MITMCACKey)
+			if err != nil {
+				return nil, fmt.Errorf("rules[%d].mitm: %w", idx, err)
+			}
+
+			i.mitmTerminators.Store(idx, terminator)
+		}
+
+		if traffic != nil && len(traffic.Masking) > 0 {
+			ruleMasker, err := masking.Compile(traffic.Masking)
+			if err != nil {
+				return nil, fmt.Errorf("rules[%d].masking: %w", idx, err)
+			}
+
+			i.maskers.Store(idx, ruleMasker)
+		}
+	}
+
+	cacheStore, err := newCacheStore(cfg.Cache)
+	if err != nil {
+		return nil, fmt.Errorf("cache: %w", err)
+	}
+	i.cacheStore = cacheStore
+
+	return i, nil
 }
 
 type interceptor struct {
@@ -94,11 +118,45 @@ type interceptor struct {
 	secretResolver *secretproviders.Resolver
 
 	// mitmTerminators maps a rule index to its TLS MITM terminator, when the
-	// rule configures mitm_hosts with a CA certificate/key.
-	mitmTerminators map[int]*interceptortls.MITMTerminator
+	// rule configures mitm_hosts with a CA certificate/key. The table is
+	// populated at construction and read concurrently while matching.
+	mitmTerminators sync.Map // int -> *interceptortls.MITMTerminator
 
-	// responseCache caches upstream responses for rules that configure cache_ttl.
-	responseCache *responseCache
+	// maskers maps a rule index to its compiled masking rules, when the rule
+	// configures masking. Masking runs on requests before secret injection and
+	// on responses before they are cached and written to the client. The table
+	// is populated at construction and read concurrently while matching.
+	maskers sync.Map // int -> *masking.RuleMasker
+
+	// cacheStore holds upstream responses for rules that configure cache_ttl.
+	// It is shared by every rule; the configured backend decides whether the
+	// data is process-local, on disk, or shared across instances.
+	cacheStore *cache.Store
+}
+
+// Close releases the resources held by the interceptor, currently the cache
+// backend. It is safe to call more than once.
+func (i *interceptor) Close() error {
+	if i == nil {
+		return nil
+	}
+
+	return i.cacheStore.Close()
+}
+
+// maskerFor returns the compiled masker for a matched rule, or nil when the
+// rule configures no masking.
+func (i *interceptor) maskerFor(match *validator.SelectedRule) *masking.RuleMasker {
+	if i == nil || match == nil {
+		return nil
+	}
+
+	masker, ok := i.maskers.Load(match.Index)
+	if !ok {
+		return nil
+	}
+
+	return masker.(*masking.RuleMasker)
 }
 
 // SetSecretResolver attaches the configured secret resolver to the interceptor.
@@ -143,12 +201,14 @@ func (i *interceptor) Run(ctx context.Context) error {
 		err = i.connectionPool.Add(ctx, func() error {
 			spanCtx, span := otel.Tracer.Start(ctx, "lightrail.proxy")
 			defer span.End()
+
 			span.SetAttributes(attribute.String("network.peer.address", client.RemoteAddr().String()))
 
-			if err := i.handleConnection(spanCtx, client); err != nil {
+			if err = i.handleConnection(spanCtx, client); err != nil {
 				span.RecordError(err)
 				i.l.Debug("connection closed", "error", err)
 			}
+
 			return nil
 		})
 		if err != nil {
@@ -239,6 +299,9 @@ func (i *interceptor) handleTLS(ctx context.Context, client net.Conn, reader *bu
 	if i.secretResolver != nil && i.secretResolver.HasBindingsForHost(host) {
 		return fmt.Errorf("TLS secret injection is unsupported without TLS interception for host %q", host)
 	}
+	if i.maskerFor(match) != nil {
+		return fmt.Errorf("%w for host %q", ErrTLSNotMasked, host)
+	}
 
 	return i.passthrough(ctx, client, reader, destination, match.Traffic.UpstreamTimeout.Std())
 }
@@ -271,6 +334,9 @@ func (i *interceptor) handleRaw(ctx context.Context, client net.Conn, reader *bu
 	if match.HasSchema {
 		return fmt.Errorf("%w for host %q: egress is not HTTP", validator.ErrUnsupportedProtocol, host)
 	}
+	if i.maskerFor(match) != nil {
+		return fmt.Errorf("%w for host %q: egress is not HTTP", ErrMaskingUnsupportedProtocol, host)
+	}
 
 	return i.passthrough(ctx, client, reader, destination, match.Traffic.UpstreamTimeout.Std())
 }
@@ -284,9 +350,6 @@ func (i *interceptor) handleHTTP(ctx context.Context, client net.Conn, reader *b
 	defer req.Body.Close()
 
 	host, port := splitHostPort(req.Host)
-	if host == "" {
-		host, port = splitHostPort(req.URL.Host)
-	}
 	if host == "" {
 		host, port = splitDestination(destination)
 	} else if port == "" {
@@ -315,12 +378,12 @@ func (i *interceptor) handleTLSTMITM(
 ) error {
 	host, _ := splitDestination(destination)
 
-	terminator, ok := i.mitmTerminators[match.Index]
+	terminator, ok := i.mitmTerminators.Load(match.Index)
 	if !ok {
 		return fmt.Errorf("no MITM terminator configured for rule %d", match.Index)
 	}
 
-	cert, err := terminator.GetCertificate(host)
+	cert, err := terminator.(*interceptortls.MITMTerminator).GetCertificate(host)
 	if err != nil {
 		return fmt.Errorf("generate MITM certificate for %q: %w", host, err)
 	}
@@ -392,32 +455,53 @@ func (i *interceptor) forwardHTTP(
 		return err
 	}
 
+	// Request masking runs before secret injection so brokered secrets are
+	// never masked, and before schema validation so the upstream sees the
+	// masked shape the schema describes.
+	if masker := i.maskerFor(match); masker.HasRequestMasking() {
+		encoding := strings.TrimSpace(req.Header.Get("Content-Encoding"))
+		if masker.HasRequestBodyMasking() && encoding != "" && !strings.EqualFold(encoding, "identity") {
+			writeJSONError(client, http.StatusBadRequest, "invalid_request", "cannot mask a compressed request body")
+			return fmt.Errorf("request masking does not support Content-Encoding %q", encoding)
+		}
+		body, err = masker.MaskRequest(req.Header, req.URL, body)
+		if err != nil {
+			if errors.Is(err, masking.ErrInvalidJSON) {
+				writeJSONError(client, http.StatusBadRequest, "invalid_request", "request body is not valid JSON for json_paths masking")
+			} else {
+				writeJSONError(client, http.StatusBadRequest, "invalid_request", "failed to mask request")
+			}
+			return err
+		}
+	}
+
 	if i.secretResolver != nil {
 		headers := make(map[string][]string, len(req.Header))
 		for key, values := range req.Header {
 			headers[key] = append([]string(nil), values...)
 		}
+
 		headers, body, err = i.secretResolver.Inject(ctx, host, req.URL, headers, body)
 		if err != nil {
 			writeJSONError(client, http.StatusBadGateway, "secret_resolution_failed", "failed to prepare outbound request credentials")
 			return fmt.Errorf("resolve outbound request secrets: %w", err)
 		}
+
 		req.Header = make(http.Header, len(headers))
 		for key, values := range headers {
 			req.Header[key] = values
 		}
 	}
+
 	if match.HasSchema {
-		if err := i.validator.Validate(ctx, match, validator.Request{
-			Host: host,
-			Port: "",
-			Body: body,
-		}); err != nil {
+		err = i.validator.Validate(ctx, match, validator.Request{Host: host, Port: "", Body: body})
+		if err != nil {
 			i.l.Warn("schema validation failed", "host", host, "rule", match.Index, "error", err)
 			writeJSONError(client, http.StatusForbidden, "schema_validation_failed", "request body does not match the endpoint schema")
 			return err
 		}
 	}
+
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.ContentLength = int64(len(body))
 	req.TransferEncoding = nil
@@ -429,18 +513,29 @@ func (i *interceptor) forwardHTTP(
 
 	// Check response cache before dialing upstream.
 	cacheTTL := traffic.CacheTTL.Std()
-	if cacheTTL > 0 && cacheableMethod(req.Method) {
-		key := cacheKey(req.Method, host, req.URL.Path, req.URL.RawQuery, body)
-		if cached, ok := i.responseCache.Get(key); ok {
-			cachedResp := cachedResponseToHTTP(cached, req)
+
+	var cacheKey string
+	if cacheTTL > 0 && cache.CacheableMethod(req.Method) {
+		cacheKey = cache.Key(req.Method, host, req.URL.Path, req.URL.RawQuery, body)
+
+		entry, cacheErr := i.cacheStore.Get(ctx, cacheKey)
+
+		switch {
+		case cacheErr == nil:
+			cachedResp := entry.ToHTTP(req)
 			cachedResp.Header.Del("Transfer-Encoding")
 			cachedResp.Header.Del("Content-Length")
-			cachedResp.ContentLength = int64(len(cached.body))
+			cachedResp.ContentLength = int64(len(entry.Body))
 			cachedResp.Close = true
-			if err := cachedResp.Write(client); err != nil {
+			if err = cachedResp.Write(client); err != nil {
 				return fmt.Errorf("write cached response: %w", err)
 			}
 			return nil
+		case errors.Is(cacheErr, cache.ErrNotFound):
+			// Cache miss: fall through to the upstream.
+		default:
+			// Fail open: rules, masking, and schema validation still run.
+			i.l.Warn("response cache read failed, treating as miss", "host", host, "error", cacheErr)
 		}
 	}
 
@@ -500,6 +595,21 @@ func (i *interceptor) forwardHTTP(
 		return err
 	}
 
+	// Response masking runs before the cache store so cached entries are
+	// already masked, and before the response is written to the client.
+	if masker := i.maskerFor(match); masker.HasResponseMasking() {
+		masked, maskErr := maskUpstreamResponse(masker, resp, respBody, maxResp)
+		if maskErr != nil {
+			if errors.Is(maskErr, errBodyTooLarge) {
+				writeJSONError(client, http.StatusBadGateway, "upstream", "response body exceeds max_response_bytes")
+			} else {
+				writeJSONError(client, http.StatusBadGateway, "upstream", "response could not be masked")
+			}
+			return maskErr
+		}
+		respBody = masked
+	}
+
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
 	resp.ContentLength = int64(len(respBody))
 	resp.Header.Del("Transfer-Encoding")
@@ -507,14 +617,17 @@ func (i *interceptor) forwardHTTP(
 	resp.Close = true
 
 	// Store successful response in cache if caching is enabled for this rule.
-	if cacheTTL > 0 && cacheableMethod(req.Method) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		key := cacheKey(req.Method, host, req.URL.Path, req.URL.RawQuery, body)
-		cached := cachedResponse{
-			statusCode: resp.StatusCode,
-			header:     resp.Header.Clone(),
-			body:       append([]byte(nil), respBody...),
+	// A store failure is logged and dropped: the response is already on its
+	// way to the client, so failing the request would buy nothing.
+	if cacheKey != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		entry := cache.Entry{
+			StatusCode: resp.StatusCode,
+			Header:     resp.Header.Clone(),
+			Body:       append([]byte(nil), respBody...),
 		}
-		i.responseCache.Set(key, cached, cacheTTL)
+		if err = i.cacheStore.Set(ctx, cacheKey, entry, cacheTTL); err != nil {
+			i.l.Warn("response cache write failed", "host", host, "error", err)
+		}
 	}
 
 	if err = resp.Write(client); err != nil {
@@ -596,13 +709,18 @@ func (i *interceptor) relay(
 	}
 
 	for _, dir := range directions {
-		if err := i.handlerPool.Add(ctx, func() error {
+		err := i.handlerPool.Add(ctx, func() error {
 			copyDirection(dir.dst, dir.src)
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			// The task never ran; report it as a finished direction so the
 			// wait loop below still observes two results.
-			results <- err
+			select {
+			case results <- err:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
 
