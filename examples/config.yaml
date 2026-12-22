@@ -4,6 +4,23 @@ log_level: info
 throughput:
   max_concurrent_connections: 256
 
+# Response cache backend, shared by every rule that sets cache_ttl. Backends:
+#   inmem  - process-local, lost on restart (default)
+#   redis  - shared across sidecar instances (needs a redis: block)
+#   pebble - embedded on-disk, survives restarts (needs a pebble: block)
+# Runtime cache failures are logged and treated as a miss: egress is never
+# blocked by a broken cache.
+cache:
+  backend: inmem
+  # redis:
+  #   addr: redis:6379
+  #   password_env: REDIS_PASSWORD   # env var name, never the value
+  #   db: 0
+  #   prefix: "lightrail:"
+  #   tls: false
+  # pebble:
+  #   path: /var/lib/lightrail/cache
+
 rules:
   # Example JSON-RPC/MCP endpoint. The schema validates the complete JSON body,
   # including the JSON-RPC envelope.
@@ -14,6 +31,28 @@ rules:
       upstream_timeout: 30s
       max_request_bytes: 1048576
       max_response_bytes: 8388608
+      cache_ttl: 60s
+      # Redact sensitive values on the way out and on the way back. Masking
+      # runs before secret injection, so brokered secrets are never redacted.
+      masking:
+        - name: redact-credentials
+          direction: both
+          headers: ["X-Api-Key"]
+          json_paths:
+            - "params.credentials"
+            - "result.items.*.ssn"
+        - name: hash-identifiers
+          direction: response
+          json_paths: ["result.user_id"]
+          strategy: hash
+          hash_prefix: "sha256:"
+          hash_length: 16
+        - name: pii-patterns
+          direction: both
+          pii: [email, credit_card, ssn]
+          patterns: ['\bEMP-\d{6}\b']
+          strategy: partial
+          keep_suffix: 4
       schema:
         type: object
         required: [jsonrpc, method]

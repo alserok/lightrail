@@ -11,6 +11,12 @@ data:
     throughput:
       max_concurrent_connections: 256
 
+    # Response cache backend for rules that set cache_ttl: inmem (default,
+    # process-local), redis (shared across sidecar instances), or pebble
+    # (embedded on-disk, point path at a volume).
+    cache:
+      backend: inmem
+
     rules:
       # Example JSON-RPC/MCP endpoint with schema validation.
       - endpoint:
@@ -20,6 +26,17 @@ data:
           upstream_timeout: 30s
           max_request_bytes: 1048576
           max_response_bytes: 8388608
+          cache_ttl: 60s
+          # Redact PII on the way out and on the way back. Masking runs before
+          # secret injection, so brokered secrets are never redacted.
+          masking:
+            - name: redact-pii
+              direction: both
+              headers: ["X-User-SSN"]
+              json_paths: ["params.credentials", "result.items.*.email"]
+              pii: [email, credit_card, ssn]
+              strategy: partial
+              keep_suffix: 4
           schema:
             type: object
             required: [jsonrpc, method]

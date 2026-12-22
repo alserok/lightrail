@@ -24,13 +24,15 @@ import (
 
 // MITMTerminator terminates TLS connections from clients by presenting a
 // leaf certificate for the requested hostname, signed by a configured CA.
-// Generated certificates are cached by hostname.
+// Generated certificates are cached by hostname and replaced once they near
+// expiry, so long-running processes keep serving valid certificates.
 type MITMTerminator struct {
 	caCert *x509.Certificate
 	caKey  crypto.Signer
 
-	mu    sync.RWMutex
-	certs map[string]*tls.Certificate
+	// certs caches generated leaf certificates by hostname. A sync.Map is
+	// used because GetCertificate runs concurrently on every MITM handshake.
+	certs sync.Map // string -> *tls.Certificate
 }
 
 // NewMITMTerminator loads a CA certificate and private key from PEM files and
@@ -70,33 +72,66 @@ func NewMITMTerminator(caCertPath, caKeyPath string) (*MITMTerminator, error) {
 	return &MITMTerminator{
 		caCert: caCert,
 		caKey:  caKey,
-		certs:  make(map[string]*tls.Certificate),
 	}, nil
 }
 
+// Leaf certificates are minted with a fixed lifetime and cached until they
+// near expiry, so a sidecar that runs for days keeps serving a valid
+// certificate instead of one that expired the day after it was first used.
+const (
+	// leafValidity is how long a generated leaf certificate is valid.
+	leafValidity = 24 * time.Hour
+	// certRenewMargin is how long before a leaf's NotAfter that we start
+	// minting a replacement, so a handshake never races the expiry.
+	certRenewMargin = time.Hour
+)
+
+// certExpiringSoon reports whether cert must be replaced because it is nil,
+// has no parsed leaf, or has expired / is within certRenewMargin of expiring.
+func certExpiringSoon(cert *tls.Certificate) bool {
+	if cert == nil || cert.Leaf == nil {
+		return true
+	}
+	return !time.Now().Before(cert.Leaf.NotAfter.Add(-certRenewMargin))
+}
+
 // GetCertificate returns a leaf certificate for host, generating and caching
-// it on first use. It implements tls.Config.GetCertificate.
+// it on first use and replacing it once it nears expiry. It implements
+// tls.Config.GetCertificate.
 func (m *MITMTerminator) GetCertificate(host string) (*tls.Certificate, error) {
-	m.mu.RLock()
-	cert, ok := m.certs[host]
-	m.mu.RUnlock()
-	if ok {
-		return cert, nil
-	}
+	for {
+		v, loaded := m.certs.Load(host)
+		if loaded {
+			cert := v.(*tls.Certificate)
+			if !certExpiringSoon(cert) {
+				return cert, nil
+			}
+		}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// Double-check after acquiring the write lock.
-	if cert, ok := m.certs[host]; ok {
-		return cert, nil
-	}
+		cert, err := m.generateCertificate(host)
+		if err != nil {
+			return nil, err
+		}
 
-	cert, err := m.generateCertificate(host)
-	if err != nil {
-		return nil, err
+		if !loaded {
+			// First use for this host: publish the certificate, or adopt the
+			// one a concurrent handshake published first, so every handshake
+			// presents the same certificate.
+			if actual, dup := m.certs.LoadOrStore(host, cert); dup {
+				return actual.(*tls.Certificate), nil
+			}
+			return cert, nil
+		}
+
+		// The cached certificate needs renewal: swap it only if it is still
+		// the one we inspected, so concurrent renewals converge on a single
+		// certificate instead of each keeping their own.
+		if m.certs.CompareAndSwap(host, v, cert) {
+			return cert, nil
+		}
+
+		// Another handshake renewed it first; loop and take theirs.
 	}
-	m.certs[host] = cert
-	return cert, nil
 }
 
 // generateCertificate creates a leaf certificate for host signed by the CA.
@@ -110,7 +145,7 @@ func (m *MITMTerminator) generateCertificate(host string) (*tls.Certificate, err
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: host},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotAfter:     time.Now().Add(leafValidity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{host},
@@ -119,6 +154,13 @@ func (m *MITMTerminator) generateCertificate(host string) (*tls.Certificate, err
 	derBytes, err := x509.CreateCertificate(rand.Reader, template, m.caCert, &key.PublicKey, m.caKey)
 	if err != nil {
 		return nil, fmt.Errorf("sign leaf certificate: %w", err)
+	}
+
+	// Keep the parsed leaf so expiry can be checked on later lookups without
+	// re-parsing the PEM.
+	leaf, err := x509.ParseCertificate(derBytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse leaf certificate: %w", err)
 	}
 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
@@ -132,6 +174,7 @@ func (m *MITMTerminator) generateCertificate(host string) (*tls.Certificate, err
 	if err != nil {
 		return nil, fmt.Errorf("build leaf key pair: %w", err)
 	}
+	tlsCert.Leaf = leaf
 	return &tlsCert, nil
 }
 

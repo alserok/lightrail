@@ -27,6 +27,25 @@ rules:
       upstream_timeout: 5s
       max_request_bytes: 1024
       max_response_bytes: 2048
+      cache_ttl: 10s
+      masking:
+        - name: redact-pii
+          direction: both
+          headers: ["X-User-SSN"]
+          query: ["ssn"]
+          json_paths: ["params.ssn", "result.items.*.email"]
+          patterns: ['\bEMP-\d{6}\b']
+          pii: [email, credit_card, ssn]
+          strategy: partial
+          keep_prefix: 0
+          keep_suffix: 4
+          mask_char: "*"
+        - name: hash-ids
+          direction: response
+          json_paths: ["result.user_id"]
+          strategy: hash
+          hash_prefix: "sha256:"
+          hash_length: 16
       schema:
         type: object
         required: [jsonrpc, method]
@@ -194,6 +213,50 @@ func TestParseDefaults(t *testing.T) {
 	if len(cfg.Rules) != 0 {
 		t.Fatalf("rules = %#v, want none", cfg.Rules)
 	}
+	if cfg.Cache.Backend != CacheBackendInmem {
+		t.Fatalf("cache.backend = %q, want %q", cfg.Cache.Backend, CacheBackendInmem)
+	}
+}
+
+func TestParseCacheBackends(t *testing.T) {
+	tests := []struct {
+		name    string
+		doc     string
+		want    string
+		backend string
+	}{
+		{
+			name:    "redis",
+			doc:     "cache: { backend: redis, redis: { addr: \"redis:6379\", db: 2, prefix: \"lr:\", tls: true } }\n",
+			backend: CacheBackendRedis,
+		},
+		{
+			name:    "pebble",
+			doc:     "cache: { backend: pebble, pebble: { path: /var/lib/lightrail/cache } }\n",
+			backend: CacheBackendPebble,
+		},
+		{
+			name:    "rocks alias",
+			doc:     "cache: { backend: rocks, pebble: { path: /var/lib/lightrail/cache } }\n",
+			backend: CacheBackendPebble,
+		},
+		{
+			name:    "case and whitespace",
+			doc:     "cache: { backend: \" Redis \", redis: { addr: \"redis:6379\" } }\n",
+			backend: CacheBackendRedis,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if cfg.Cache.Backend != tc.backend {
+				t.Fatalf("cache.backend = %q, want %q", cfg.Cache.Backend, tc.backend)
+			}
+		})
+	}
 }
 
 func TestRuleDefaults(t *testing.T) {
@@ -235,6 +298,8 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 		"rule":     "rules:\n  - bogus: 1\n",
 		"endpoint": "rules:\n  - endpoint:\n      bogus: 1\n",
 		"tracing":  "tracing:\n  bogus: 1\n",
+		"cache":    "cache:\n  bogus: 1\n",
+		"masking":  "rules:\n  - endpoint: { value: example.com }\n    rule:\n      masking:\n        - pii: [email]\n          bogus: 1\n",
 		"binding":  "secrets_provider:\n  - provider: {}\n    bindings:\n      - name: x\n        endpoint: { value: example.com }\n        ref: env://X\n        inject: { header: X }\n        bogus: 1\n",
 	}
 	for name, doc := range docs {
@@ -350,6 +415,14 @@ secrets_provider:
   - provider:
       azure: { vault_url: "http://vault.azure.net" }
 `, "must use https"},
+		{"cache backend", "cache: { backend: memcached }\n", "cache.backend must be"},
+		{"cache redis block", "cache: { backend: redis }\n", "cache.redis is required"},
+		{"cache redis addr", "cache: { backend: redis, redis: {} }\n", "cache.redis.addr is required"},
+		{"cache redis db", "cache: { backend: redis, redis: { addr: \"localhost:6379\", db: -1 } }\n", "cache.redis.db must be >= 0"},
+		{"cache pebble block", "cache: { backend: pebble }\n", "cache.pebble is required"},
+		{"cache pebble path", "cache: { backend: pebble, pebble: {} }\n", "cache.pebble.path is required"},
+		{"cache stale redis block", "cache: { backend: inmem, redis: { addr: \"localhost:6379\" } }\n", "cache.redis is set but cache.backend"},
+		{"cache stale pebble block", "cache: { backend: inmem, pebble: { path: /tmp/c } }\n", "cache.pebble is set but cache.backend"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

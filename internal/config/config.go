@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alserok/lightrail/internal/schema"
 	"gopkg.in/yaml.v3"
@@ -52,6 +53,41 @@ type Config struct {
 	Rules           []Rule            `yaml:"rules"`
 	SecretsProvider []SecretsProvider `yaml:"secrets_provider"`
 	Tracing         *TracingProvider  `yaml:"tracing"`
+	Cache           CacheConfig       `yaml:"cache"`
+}
+
+// Supported response cache backends.
+const (
+	CacheBackendInmem  = "inmem"  // process-local, lost on restart
+	CacheBackendRedis  = "redis"  // shared across sidecar instances
+	CacheBackendPebble = "pebble" // embedded on-disk, survives restarts
+)
+
+// CacheConfig selects where upstream responses are cached. Caching only
+// happens for rules that opt in with cache_ttl; the backend is shared by all
+// of them. Backend failures at runtime are treated as cache misses, so a
+// broken cache never blocks egress.
+type CacheConfig struct {
+	Backend string       `yaml:"backend,omitempty"` // inmem (default), redis, pebble
+	Redis   *RedisCache  `yaml:"redis,omitempty"`
+	Pebble  *PebbleCache `yaml:"pebble,omitempty"`
+}
+
+// RedisCache configures the Redis response cache backend.
+type RedisCache struct {
+	Addr     string `yaml:"addr"`
+	Username string `yaml:"username,omitempty"`
+	// PasswordEnv names an environment variable holding the password, keeping
+	// secret values out of the configuration file.
+	PasswordEnv string `yaml:"password_env,omitempty"`
+	DB          int    `yaml:"db,omitempty"`
+	Prefix      string `yaml:"prefix,omitempty"`
+	TLS         bool   `yaml:"tls,omitempty"`
+}
+
+// PebbleCache configures the embedded on-disk response cache backend.
+type PebbleCache struct {
+	Path string `yaml:"path"`
 }
 
 // Throughput bounds how many connections the data plane handles concurrently.
@@ -71,19 +107,61 @@ type Endpoint struct {
 	Value string  `yaml:"value"`
 }
 
+// Supported masking directions, strategies, and built-in PII detectors.
+const (
+	MaskDirectionBoth     = "both"
+	MaskDirectionRequest  = "request"
+	MaskDirectionResponse = "response"
+
+	MaskStrategyPartial = "partial"
+	MaskStrategyHash    = "hash"
+
+	MaskPIIEmail      = "email"
+	MaskPIICreditCard = "credit_card"
+	MaskPIISSN        = "ssn"
+	MaskPIIPhone      = "phone"
+	MaskPIIIPv4       = "ipv4"
+	MaskPIIJWT        = "jwt"
+	MaskPIIAPIKey     = "api_key"
+
+	defaultMaskChar   = "*"
+	defaultKeepSuffix = 4
+	defaultHashPrefix = "sha256:"
+	defaultHashLength = 16
+)
+
 // TrafficRule configures transparent interception and request limits.
 type TrafficRule struct {
-	RedirectPort     int      `yaml:"redirect_port"`
-	Mark             int      `yaml:"mark"`
-	MITMHosts        []string `yaml:"mitm_hosts,omitempty"`
-	MITMCACert       string   `yaml:"mitm_ca_cert,omitempty"`
-	MITMCACKey       string   `yaml:"mitm_ca_key,omitempty"`
-	ExcludeCIDRs     []string `yaml:"exclude_cidrs,omitempty"`
-	UpstreamTimeout  Duration `yaml:"upstream_timeout"`
-	MaxRequestBytes  int64    `yaml:"max_request_bytes"`
-	MaxResponseBytes int64    `yaml:"max_response_bytes"`
-	CacheTTL         Duration `yaml:"cache_ttl,omitempty"`
-	Schema           any      `yaml:"schema"`
+	RedirectPort     int        `yaml:"redirect_port"`
+	Mark             int        `yaml:"mark"`
+	MITMHosts        []string   `yaml:"mitm_hosts,omitempty"`
+	MITMCACert       string     `yaml:"mitm_ca_cert,omitempty"`
+	MITMCACKey       string     `yaml:"mitm_ca_key,omitempty"`
+	ExcludeCIDRs     []string   `yaml:"exclude_cidrs,omitempty"`
+	UpstreamTimeout  Duration   `yaml:"upstream_timeout"`
+	MaxRequestBytes  int64      `yaml:"max_request_bytes"`
+	MaxResponseBytes int64      `yaml:"max_response_bytes"`
+	CacheTTL         Duration   `yaml:"cache_ttl,omitempty"`
+	Masking          []MaskRule `yaml:"masking,omitempty"`
+	Schema           any        `yaml:"schema"`
+}
+
+// MaskRule configures sensitive data masking on HTTP requests and/or responses
+// matched by a TrafficRule.
+type MaskRule struct {
+	Name       string   `yaml:"name,omitempty"`
+	Direction  string   `yaml:"direction,omitempty"`   // both (default), request, response
+	Headers    []string `yaml:"headers,omitempty"`     // HTTP header names to mask
+	Query      []string `yaml:"query,omitempty"`       // URL query parameter names to mask (requests)
+	JSONPaths  []string `yaml:"json_paths,omitempty"`  // dotted JSON paths (supports '*' wildcard segment)
+	Patterns   []string `yaml:"patterns,omitempty"`    // custom regular expressions
+	PII        []string `yaml:"pii,omitempty"`         // built-in PII detectors
+	Strategy   string   `yaml:"strategy,omitempty"`    // partial (default) or hash
+	KeepPrefix int      `yaml:"keep_prefix,omitempty"` // leading characters preserved in partial mode
+	KeepSuffix *int     `yaml:"keep_suffix,omitempty"` // trailing characters preserved in partial mode (default 4)
+	MaskChar   string   `yaml:"mask_char,omitempty"`   // single character for partial mask (default "*")
+	HashPrefix *string  `yaml:"hash_prefix,omitempty"` // prefix for hash mode (default "sha256:")
+	HashLength int      `yaml:"hash_length,omitempty"` // hex digest length in hash mode, 8..64 (default 16)
 }
 
 // SecretsProvider configures secret providers and the bindings that inject values
@@ -213,6 +291,7 @@ func Default() *Config {
 		Throughput: Throughput{
 			MaxConcurrentConnections: defaultMaxConcurrentConnections,
 		},
+		Cache: CacheConfig{Backend: CacheBackendInmem},
 	}
 }
 
@@ -268,6 +347,15 @@ func Parse(data []byte) (*Config, error) {
 }
 
 func (c *Config) normalize() {
+	c.Cache.Backend = strings.ToLower(strings.TrimSpace(c.Cache.Backend))
+	if c.Cache.Backend == "" {
+		c.Cache.Backend = CacheBackendInmem
+	}
+	// "rocks" is an accepted alias for the Pebble backend.
+	if c.Cache.Backend == "rocks" {
+		c.Cache.Backend = CacheBackendPebble
+	}
+
 	for i := range c.Rules {
 		rule := &c.Rules[i]
 		if rule.Rule == nil {
@@ -290,6 +378,34 @@ func (c *Config) normalize() {
 		if rule.Rule.MaxResponseBytes == 0 {
 			rule.Rule.MaxResponseBytes = defaultMaxResponseBytes
 		}
+		for j := range rule.Rule.Masking {
+			rule.Rule.Masking[j].normalize()
+		}
+	}
+}
+
+func (m *MaskRule) normalize() {
+	m.Direction = strings.ToLower(strings.TrimSpace(m.Direction))
+	if m.Direction == "" {
+		m.Direction = MaskDirectionBoth
+	}
+	m.Strategy = strings.ToLower(strings.TrimSpace(m.Strategy))
+	if m.Strategy == "" {
+		m.Strategy = MaskStrategyPartial
+	}
+	if m.MaskChar == "" {
+		m.MaskChar = defaultMaskChar
+	}
+	if m.KeepSuffix == nil {
+		keep := defaultKeepSuffix
+		m.KeepSuffix = &keep
+	}
+	if m.HashPrefix == nil {
+		prefix := defaultHashPrefix
+		m.HashPrefix = &prefix
+	}
+	if m.HashLength == 0 {
+		m.HashLength = defaultHashLength
 	}
 }
 
@@ -333,6 +449,7 @@ func (c *Config) Validate() error {
 	if c.Tracing != nil {
 		c.Tracing.validate(v, "tracing")
 	}
+	c.Cache.validate(v)
 
 	if len(v.Problems) > 0 {
 		return v
@@ -426,6 +543,110 @@ func (r TrafficRule) validate(v *ValidationError, prefix string, listenerPort in
 	}
 	if r.CacheTTL < 0 {
 		v.add("%s.cache_ttl must be >= 0", prefix)
+	}
+	for i := range r.Masking {
+		r.Masking[i].validate(v, fmt.Sprintf("%s.masking[%d]", prefix, i))
+	}
+}
+
+func (m MaskRule) validate(v *ValidationError, prefix string) {
+	direction := strings.ToLower(strings.TrimSpace(m.Direction))
+	if direction == "" {
+		direction = MaskDirectionBoth
+	}
+	switch direction {
+	case MaskDirectionBoth, MaskDirectionRequest, MaskDirectionResponse:
+	default:
+		v.add("%s.direction must be both, request, or response", prefix)
+	}
+
+	totalTargets := len(m.Headers) + len(m.Query) + len(m.JSONPaths) + len(m.Patterns) + len(m.PII)
+	if totalTargets == 0 {
+		v.add("%s must configure at least one of headers, query, json_paths, patterns, or pii", prefix)
+	}
+
+	if direction == MaskDirectionResponse && len(m.Query) > 0 {
+		v.add("%s.query cannot be used when direction is response", prefix)
+	}
+
+	for i, h := range m.Headers {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" {
+			v.add("%s.headers[%d] is empty", prefix, i)
+		} else if strings.ContainsAny(trimmed, " \t\r\n:") {
+			v.add("%s.headers[%d] %q is not a valid HTTP header name", prefix, i, h)
+		}
+	}
+
+	for i, q := range m.Query {
+		if strings.TrimSpace(q) == "" {
+			v.add("%s.query[%d] is empty", prefix, i)
+		}
+	}
+
+	for i, path := range m.JSONPaths {
+		trimmed := strings.TrimSpace(path)
+		if trimmed == "" {
+			v.add("%s.json_paths[%d] is empty", prefix, i)
+			continue
+		}
+		for _, part := range strings.Split(trimmed, ".") {
+			if part == "" || strings.ContainsAny(part, "[]") {
+				v.add("%s.json_paths[%d] %q must be a dotted JSON path (wildcards use '*')", prefix, i, path)
+				break
+			}
+		}
+	}
+
+	for i, pattern := range m.Patterns {
+		if strings.TrimSpace(pattern) == "" {
+			v.add("%s.patterns[%d] is empty", prefix, i)
+			continue
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			v.add("%s.patterns[%d] is not a valid regular expression: %v", prefix, i, err)
+		}
+	}
+
+	for i, pii := range m.PII {
+		switch strings.ToLower(strings.TrimSpace(pii)) {
+		case MaskPIIEmail, MaskPIICreditCard, MaskPIISSN, MaskPIIPhone, MaskPIIIPv4, MaskPIIJWT, MaskPIIAPIKey:
+		default:
+			v.add("%s.pii[%d] %q must be one of email, credit_card, ssn, phone, ipv4, jwt, api_key", prefix, i, pii)
+		}
+	}
+
+	strategy := strings.ToLower(strings.TrimSpace(m.Strategy))
+	if strategy == "" {
+		strategy = MaskStrategyPartial
+	}
+	switch strategy {
+	case MaskStrategyPartial, MaskStrategyHash:
+	default:
+		v.add("%s.strategy must be partial or hash", prefix)
+	}
+
+	if m.KeepPrefix < 0 {
+		v.add("%s.keep_prefix must be >= 0", prefix)
+	}
+	if m.KeepSuffix != nil && *m.KeepSuffix < 0 {
+		v.add("%s.keep_suffix must be >= 0", prefix)
+	}
+
+	maskChar := m.MaskChar
+	if maskChar == "" {
+		maskChar = defaultMaskChar
+	}
+	if utf8.RuneCountInString(maskChar) != 1 {
+		v.add("%s.mask_char must be a single character", prefix)
+	}
+
+	hashLength := m.HashLength
+	if hashLength == 0 {
+		hashLength = defaultHashLength
+	}
+	if hashLength < 8 || hashLength > 64 {
+		v.add("%s.hash_length must be between 8 and 64", prefix)
 	}
 }
 
@@ -576,6 +797,45 @@ func (r TracingProvider) validate(v *ValidationError, prefix string) {
 		if strings.TrimSpace(key) == "" {
 			v.add("%s.headers contains an empty key", prefix)
 		}
+	}
+}
+
+// validate checks the selected cache backend and its settings.
+func (c CacheConfig) validate(v *ValidationError) {
+	backend := strings.ToLower(strings.TrimSpace(c.Backend))
+	if backend == "" {
+		backend = CacheBackendInmem
+	}
+
+	switch backend {
+	case CacheBackendInmem:
+		if c.Redis != nil {
+			v.add("cache.redis is set but cache.backend is %q", backend)
+		}
+		if c.Pebble != nil {
+			v.add("cache.pebble is set but cache.backend is %q", backend)
+		}
+	case CacheBackendRedis:
+		if c.Redis == nil {
+			v.add("cache.redis is required when cache.backend is redis")
+			return
+		}
+		if strings.TrimSpace(c.Redis.Addr) == "" {
+			v.add("cache.redis.addr is required")
+		}
+		if c.Redis.DB < 0 {
+			v.add("cache.redis.db must be >= 0")
+		}
+	case CacheBackendPebble:
+		if c.Pebble == nil {
+			v.add("cache.pebble is required when cache.backend is pebble")
+			return
+		}
+		if strings.TrimSpace(c.Pebble.Path) == "" {
+			v.add("cache.pebble.path is required")
+		}
+	default:
+		v.add("cache.backend must be inmem, redis, or pebble (rocks)")
 	}
 }
 
