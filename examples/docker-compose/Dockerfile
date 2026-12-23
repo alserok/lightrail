@@ -6,7 +6,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /bin/lightrail-sidecar ./cmd/lightrail/sidecar
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /bin/lightrail-sidecar ./cmd/lightrail-sidecar
 
 # Minimal runtime image.
 FROM gcr.io/distroless/static:nonroot

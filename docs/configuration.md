@@ -49,7 +49,7 @@ Validate before deploying — the CLI parses strictly, so unknown fields are
 errors rather than silent typos:
 
 ```bash
-go run ./cmd/lightrail/cli config validate --config examples/config.yaml
+go run ./cmd/lightrail config validate --config examples/config.yaml
 ```
 
 ## Top-level fields

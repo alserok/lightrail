@@ -104,7 +104,7 @@ Create one with the CLI:
 
 ```bash
 echo '{"api-token":"super-secret-value","db-password":"db-secret"}' \
-  | go run ./cmd/lightrail/cli seal --key-env LIGHTRAIL_FILE_KEY \
+  | go run ./cmd/lightrail seal --key-env LIGHTRAIL_FILE_KEY \
     > examples/providers/secrets.enc.json
 ```
 

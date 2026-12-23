@@ -90,22 +90,14 @@ matching toolchain for you) and a Linux environment for transparent
 interception — a pod, a VM, a container, or WSL2. On macOS and Windows, run it
 through Docker.
 
-```bash
-git clone https://github.com/alserok/lightrail && cd lightrail
-
-# 1. Check a config parses — works on any OS
-go run ./cmd/lightrail/cli config validate --config examples/config.yaml
-
-# 2. Run the sidecar against it
-go run ./cmd/lightrail/sidecar --config examples/config.yaml
-```
-
-Or build the static binaries:
+Install the CLI straight into your `GOBIN` (default
+`$(go env GOPATH)/bin`):
 
 ```bash
-go build -trimpath -o bin/lightrail ./cmd/lightrail/cli
-GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
-  -o bin/lightrail-sidecar ./cmd/lightrail/sidecar
+go install github.com/alserok/lightrail/cmd/lightrail@latest
+
+lightrail version
+lightrail config validate --config examples/config.yaml
 ```
 
 Your first rule is a few lines:
