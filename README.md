@@ -119,8 +119,9 @@ rules:
 ```
 
 Everything else is optional. [`examples/`](examples/) ships ready-to-validate
-configs for every secret provider, a deny-all starter, and full Docker Compose
-and Kubernetes stacks.
+configs for every secret provider, a deny-all starter, full Docker Compose
+and Kubernetes stacks, and an [Ollama agent demo](examples/docker/) — MCP and
+curl tools behind a transparent sidecar the agent knows nothing about.
 
 ## Deploy
 
@@ -134,6 +135,10 @@ docker pull ghcr.io/alserok/lightrail:latest
 
 # Docker Compose — sidecar plus a sample app
 docker compose -f examples/docker-compose/docker-compose.yml up --build
+
+# Ollama agent with MCP + curl tools behind a transparent sidecar
+# (the agent itself has no idea the sidecar exists)
+docker compose -f examples/ollama/docker-compose.yml up
 
 # Kubernetes — manual sidecar injection, no webhook or operator
 kubectl apply -f examples/kubernetes/serviceaccount.yaml

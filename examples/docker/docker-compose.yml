@@ -1,0 +1,142 @@
+# Ollama AI agent with curl and MCP tools, behind a transparent Lightrail
+# egress sidecar.
+#
+# The agent shares the sidecar's network namespace and knows NOTHING about it:
+# no proxy variables, no special ports, no sidecar-aware code. Netfilter rules
+# installed in the shared namespace silently route every outbound TCP
+# connection into Lightrail's listener, where policy decides what may leave:
+#
+#   ollama       -> allowed (the agent's LLM backend)
+#   mcp          -> allowed, JSON-RPC envelope schema-validated
+#   example.com  -> allowed, TLS passthrough (no MITM configured)
+#   anything else-> denied (403 egress_denied) - including www.example.com,
+#                   which resolves fine but matches no rule
+#
+# Linux only: the transparent path needs iptables + SO_ORIGINAL_DST.
+#
+#   docker compose -f examples/ollama/docker-compose.yml up
+#
+# Optionally pick a different model (default pulls ~2 GB on first run):
+#
+#   OLLAMA_MODEL=qwen3:4b docker compose -f examples/ollama/docker-compose.yml up
+services:
+  # The agent's model server. Static address so the agent's hosts file (see
+  # below) stays valid across restarts.
+  ollama:
+    image: ollama/ollama:latest
+    networks:
+      agent-net:
+        ipv4_address: 172.28.0.10
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: pull the model the agent will use (cached in the volume, so
+  # later runs skip the download). A normal network member, so it resolves
+  # "ollama" through Docker's embedded DNS.
+  ollama-pull:
+    image: ollama/ollama:latest
+    networks:
+      - agent-net
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-llama3.2:3b}"]
+
+  # A minimal MCP tool server speaking JSON-RPC over plain HTTP.
+  # Static address for the same reason as ollama above.
+  mcp:
+    image: python:3.12-slim
+    networks:
+      agent-net:
+        ipv4_address: 172.28.0.11
+    volumes:
+      - ./mcp/server.py:/server.py:ro
+    command: ["python", "/server.py"]
+
+  # The transparent egress sidecar. It OWNS the network namespace the agent
+  # lives in, so redirect rules installed into that namespace apply to the
+  # agent's traffic while the agent stays completely unaware.
+  lightrail:
+    build:
+      context: ../..
+      dockerfile: extra/Dockerfile
+    image: lightrail:latest
+    networks:
+      - agent-net
+    volumes:
+      - ./lightrail/config.yaml:/etc/lightrail/config.yaml:ro
+    command: ["--config", "/etc/lightrail/config.yaml"]
+
+  # One-shot: installs the redirect rules in lightrail's network namespace,
+  # then exits. Runs before the agent starts.
+  redirect:
+    image: alpine:3.20
+    network_mode: service:lightrail
+    depends_on:
+      - lightrail
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - |
+        apk add --no-cache iptables
+        # Lightrail runs as the distroless nonroot user (65532). Its own
+        # upstream dials must bypass the redirect or they would loop back
+        # into the sidecar forever. The agent runs as a different uid, so
+        # only its traffic is captured.
+        iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN
+        # Loopback and DNS stay direct.
+        iptables -t nat -A OUTPUT -o lo -j RETURN
+        iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
+        # Everything else the agent sends counts as egress: capture it.
+        iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001
+        echo "lightrail redirect rules installed"
+
+  # The AI agent: reasons with Ollama, discovers and calls MCP tools, and can
+  # fetch URLs with an HTTP tool. Note what is NOT here: no HTTP_PROXY, no
+  # HTTPS_PROXY, no NO_PROXY, no sidecar address anywhere. Plain HTTP calls.
+  #
+  # The static /etc/hosts exists because containers sharing another
+  # container's network namespace cannot use Docker's embedded name
+  # resolution - only network members get that. External names (example.com)
+  # still resolve normally through the nameserver. External DNS keeps working
+  # because the redirect rules only capture TCP, and DNS queries are UDP.
+  agent:
+    image: python:3.12-slim
+    network_mode: service:lightrail
+    depends_on:
+      lightrail:
+        condition: service_started
+      redirect:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      MCP_URL: http://mcp:3000
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      AGENT_TASK: ${AGENT_TASK:-}
+    volumes:
+      - ./agent/agent.py:/agent.py:ro
+      - ./agent/hosts:/etc/hosts:ro
+    command: ["python", "/agent.py"]
+
+networks:
+  agent-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  ollama-models:

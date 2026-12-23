@@ -1,0 +1,62 @@
+# Egress policy for the Ollama agent demo. Validate locally with:
+#   go run ./cmd/lightrail config validate --config examples/ollama/lightrail/config.yaml
+#
+# Rules match on the HTTP Host header (plain HTTP) or TLS SNI (HTTPS).
+# Everything that matches no rule is denied.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 64
+
+rules:
+  # The agent's LLM backend. Plain HTTP on the compose network; generation is
+  # slow, so give it a generous timeout and response budget.
+  - endpoint:
+      type: exact
+      value: ollama
+    rule:
+      upstream_timeout: 300s
+      max_request_bytes: 1048576
+      max_response_bytes: 33554432
+
+  # The MCP tool server. Every request body is validated against a JSON-RPC
+  # envelope, so a malformed or non-JSON-RPC call never reaches the tools.
+  # (MCP calls are always POSTs with a body; bodyless requests would fail
+  # schema validation.)
+  - endpoint:
+      type: exact
+      value: mcp
+    rule:
+      upstream_timeout: 30s
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+      schema:
+        type: object
+        required: [jsonrpc, method]
+        properties:
+          jsonrpc:
+            const: "2.0"
+          method:
+            type: string
+          id:
+            oneOf:
+              - type: string
+              - type: integer
+          params:
+            type: object
+        additionalProperties: true
+
+  # External targets for the agent's HTTP tool. HTTPS here is plain TLS
+  # passthrough: no mitm_hosts, so the connection stays end-to-end encrypted
+  # and Lightrail only matches on SNI.
+  - endpoint:
+      type: exact
+      value: example.com
+    rule:
+      upstream_timeout: 30s
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+
+  # No rule for www.example.com on purpose: it resolves to the same address
+  # but matches nothing, so the agent's call to it is denied. Host-level
+  # allowlisting, not IP-level.
