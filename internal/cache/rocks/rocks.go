@@ -6,10 +6,11 @@ package rocks
 import (
 	"context"
 	"encoding/binary"
-	"errors"
+	e "errors"
 	"fmt"
 	"time"
 
+	"github.com/alserok/lightrail/internal/errors"
 	"github.com/cockroachdb/pebble/v2"
 
 	"github.com/alserok/lightrail/internal/cache"
@@ -46,8 +47,8 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 	// so it is copied before the closer is released.
 	value, closer, err := c.db.Get([]byte(key))
 	if err != nil {
-		if errors.Is(err, pebble.ErrNotFound) {
-			return nil, cache.ErrNotFound
+		if e.Is(err, pebble.ErrNotFound) {
+			return nil, errors.ErrNotFound
 		}
 		return nil, fmt.Errorf("cache get: %w", err)
 	}
@@ -55,13 +56,13 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 	_ = closer.Close()
 
 	if len(stored) < expiryLen {
-		return nil, cache.ErrNotFound
+		return nil, errors.ErrNotFound
 	}
 	if expiresAt := int64(binary.BigEndian.Uint64(stored[:expiryLen])); expiresAt != 0 {
 		if time.Now().UnixNano() > expiresAt {
 			// Best-effort cleanup; the next Get repeats it if this fails.
 			_ = c.db.Delete([]byte(key), pebble.NoSync)
-			return nil, cache.ErrNotFound
+			return nil, errors.ErrNotFound
 		}
 	}
 	return stored[expiryLen:], nil

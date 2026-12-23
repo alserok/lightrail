@@ -1,16 +1,17 @@
 package interceptor
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
-	"errors"
+	e "errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/alserok/lightrail/internal/errors"
 	"github.com/alserok/lightrail/internal/interceptor/tls"
+	"github.com/alserok/lightrail/internal/utils/readers"
 )
 
 func TestParseClientHelloSNI(t *testing.T) {
@@ -37,82 +38,14 @@ func TestParseClientHelloSNI(t *testing.T) {
 	}
 }
 
-func TestPeekPrefixTLS(t *testing.T) {
-	hello := clientHello("api.example.com")
-	reader := bufio.NewReaderSize(bytes.NewReader(hello), readBufSize)
-
-	prefix, err := peekPrefix(reader)
-	if err != nil {
-		t.Fatalf("peekPrefix() error = %v", err)
-	}
-	if !bytes.Equal(prefix, hello) {
-		t.Fatalf("peekPrefix() returned %d bytes, want %d", len(prefix), len(hello))
-	}
-}
-
-func TestPeekPrefixHTTP(t *testing.T) {
-	request := "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n{}"
-	reader := bufio.NewReaderSize(strings.NewReader(request), readBufSize)
-
-	prefix, err := peekPrefix(reader)
-	if err != nil {
-		t.Fatalf("peekPrefix() error = %v", err)
-	}
-	if string(prefix) != request[:8] {
-		t.Fatalf("peekPrefix() = %q, want %q", prefix, request[:8])
-	}
-}
-
-func TestIsTLSHello(t *testing.T) {
-	if !isTLSHello([]byte{0x16, 0x03, 0x01}) {
-		t.Fatal("isTLSHello() = false for a TLS handshake")
-	}
-	if isTLSHello([]byte("GET ")) {
-		t.Fatal("isTLSHello() = true for HTTP")
-	}
-}
-
-func TestHasHTTPMethod(t *testing.T) {
-	for _, prefix := range []string{"GET /", "POST /", "PUT /", "PATCH /", "DELETE /", "HEAD /", "OPTIONS /", "CONNECT ", "TRACE /"} {
-		if !isHTTP([]byte(prefix)) {
-			t.Errorf("hasHTTPMethod(%q) = false", prefix)
-		}
-	}
-	for _, prefix := range []string{"PRI * HTTP/2.0", "get /", "garbage", ""} {
-		if isHTTP([]byte(prefix)) {
-			t.Errorf("hasHTTPMethod(%q) = true", prefix)
-		}
-	}
-}
-
-func TestSplitHostPort(t *testing.T) {
-	tests := []struct {
-		input string
-		host  string
-		port  string
-	}{
-		{"1.2.3.4:443", "1.2.3.4", "443"},
-		{"example.com:8443", "example.com", "8443"},
-		{"example.com", "example.com", ""},
-		{"", "", ""},
-		{"[2001:db8::1]:443", "2001:db8::1", "443"},
-	}
-	for _, tc := range tests {
-		host, port := splitHostPort(tc.input)
-		if host != tc.host || port != tc.port {
-			t.Errorf("splitHostPort(%q) = %q, %q; want %q, %q", tc.input, host, port, tc.host, tc.port)
-		}
-	}
-}
-
 func TestReadLimited(t *testing.T) {
-	if data, err := readLimited(nil, 10); err != nil || data != nil {
+	if data, err := readers.ReadLimited(nil, 10); err != nil || data != nil {
 		t.Fatalf("readLimited(nil) = %v, %v", data, err)
 	}
-	if data, err := readLimited(strings.NewReader("hello"), 5); err != nil || string(data) != "hello" {
+	if data, err := readers.ReadLimited(strings.NewReader("hello"), 5); err != nil || string(data) != "hello" {
 		t.Fatalf("readLimited() = %q, %v", data, err)
 	}
-	if _, err := readLimited(strings.NewReader("hello"), 4); !errors.Is(err, errBodyTooLarge) {
+	if _, err := readers.ReadLimited(strings.NewReader("hello"), 4); !e.Is(err, errors.ErrBodyTooLarge) {
 		t.Fatalf("readLimited(too large) error = %v", err)
 	}
 }

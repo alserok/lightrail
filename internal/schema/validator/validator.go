@@ -4,26 +4,16 @@ package validator
 
 import (
 	"context"
-	"errors"
+	e "errors"
 	"fmt"
 	"net"
 	"regexp"
 	"strings"
 
 	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/errors"
 	"github.com/alserok/lightrail/internal/schema"
 	"github.com/santhosh-tekuri/jsonschema/v6"
-)
-
-var (
-	// ErrNoMatchingRule means egress is denied because no rule matched.
-	ErrNoMatchingRule = errors.New("no matching egress rule")
-	// ErrTLSNotIntercepted means a schema rule matched TLS traffic, but the
-	// encrypted body cannot be validated without TLS interception.
-	ErrTLSNotIntercepted = errors.New("TLS request cannot be schema-validated")
-	// ErrUnsupportedProtocol means a rule requires schema validation, but the
-	// request is not parseable as HTTP.
-	ErrUnsupportedProtocol = errors.New("request cannot be schema-validated")
 )
 
 // Request is the outbound request information available for matching and
@@ -134,7 +124,7 @@ func (v *validator) Match(ctx context.Context, req Request) (*SelectedRule, erro
 		}, nil
 	}
 
-	return nil, fmt.Errorf("%w for host %q", ErrNoMatchingRule, req.Host)
+	return nil, fmt.Errorf("%w for host %q", errors.ErrNoMatchingRule, req.Host)
 }
 
 // Validate applies the selected rule's schema to req. A rule without a schema
@@ -147,13 +137,13 @@ func (v *validator) Validate(ctx context.Context, rule *SelectedRule, req Reques
 		return err
 	}
 	if rule == nil {
-		return errors.New("validator: nil rule")
+		return e.New("validator: nil rule")
 	}
 	if rule.compiled == nil {
 		return nil
 	}
 	if req.TLS {
-		return fmt.Errorf("%w for host %q", ErrTLSNotIntercepted, req.Host)
+		return fmt.Errorf("%w for host %q", errors.ErrTLSNotIntercepted, req.Host)
 	}
 
 	if err := schema.Validate(rule.compiled, req.Body); err != nil {
@@ -180,7 +170,7 @@ type matcher struct {
 func newMatcher(endpoint config.Endpoint) (matcher, error) {
 	value := strings.TrimSpace(endpoint.Value)
 	if value == "" {
-		return matcher{}, errors.New("endpoint.value is required")
+		return matcher{}, e.New("endpoint.value is required")
 	}
 
 	kind := "exact"

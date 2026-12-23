@@ -7,7 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
+	e "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,11 +19,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/errors"
+	"github.com/alserok/lightrail/internal/utils/readers"
 )
-
-// ErrInvalidJSON is returned when request masking configures json_paths on a
-// non-empty request body that is not valid structured JSON.
-var ErrInvalidJSON = errors.New("payload is not valid JSON for json_paths masking")
 
 var builtinPIIPatterns = map[string]*regexp.Regexp{
 	config.MaskPIIEmail:      regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`),
@@ -123,7 +121,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 		keepSuffix = *r.KeepSuffix
 	}
 	if r.KeepPrefix < 0 || keepSuffix < 0 {
-		return compiledRule{}, errors.New("keep_prefix and keep_suffix must be >= 0")
+		return compiledRule{}, e.New("keep_prefix and keep_suffix must be >= 0")
 	}
 
 	maskChar := r.MaskChar
@@ -131,7 +129,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 		maskChar = "*"
 	}
 	if utf8.RuneCountInString(maskChar) != 1 {
-		return compiledRule{}, errors.New("mask_char must be a single character")
+		return compiledRule{}, e.New("mask_char must be a single character")
 	}
 
 	hashPrefix := "sha256:"
@@ -143,7 +141,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 		hashLength = 16
 	}
 	if hashLength < 8 || hashLength > 64 {
-		return compiledRule{}, errors.New("hash_length must be between 8 and 64")
+		return compiledRule{}, e.New("hash_length must be between 8 and 64")
 	}
 
 	cr := compiledRule{
@@ -159,7 +157,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 	for _, h := range r.Headers {
 		trimmed := strings.TrimSpace(h)
 		if trimmed == "" {
-			return compiledRule{}, errors.New("header name is empty")
+			return compiledRule{}, e.New("header name is empty")
 		}
 		cr.headers = append(cr.headers, trimmed)
 	}
@@ -167,7 +165,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 	for _, q := range r.Query {
 		trimmed := strings.TrimSpace(q)
 		if trimmed == "" {
-			return compiledRule{}, errors.New("query parameter name is empty")
+			return compiledRule{}, e.New("query parameter name is empty")
 		}
 		cr.query = append(cr.query, trimmed)
 	}
@@ -175,7 +173,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 	for _, path := range r.JSONPaths {
 		trimmed := strings.TrimSpace(path)
 		if trimmed == "" {
-			return compiledRule{}, errors.New("json_path is empty")
+			return compiledRule{}, e.New("json_path is empty")
 		}
 		parts := strings.Split(trimmed, ".")
 		for _, part := range parts {
@@ -200,7 +198,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 
 	for _, pattern := range r.Patterns {
 		if strings.TrimSpace(pattern) == "" {
-			return compiledRule{}, errors.New("regex pattern is empty")
+			return compiledRule{}, e.New("regex pattern is empty")
 		}
 		re, err := regexp.Compile(pattern)
 		if err != nil {
@@ -210,7 +208,7 @@ func compileOne(r config.MaskRule) (compiledRule, error) {
 	}
 
 	if len(cr.headers)+len(cr.query)+len(cr.jsonPaths)+len(cr.matchers) == 0 {
-		return compiledRule{}, errors.New("masking rule has no targets or patterns")
+		return compiledRule{}, e.New("masking rule has no targets or patterns")
 	}
 
 	return cr, nil
@@ -405,7 +403,7 @@ func maskBody(body []byte, rules []compiledRule, requireValidJSON bool) ([]byte,
 	}
 
 	if requireValidJSON {
-		return nil, ErrInvalidJSON
+		return nil, errors.ErrInvalidJSON
 	}
 
 	// Non-JSON payload: apply regex/PII matchers directly to the byte slice.
@@ -436,7 +434,7 @@ func decodeStructuredJSON(body []byte) (any, bool) {
 		return nil, false
 	}
 	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+	if err := dec.Decode(&trailing); !e.Is(err, io.EOF) {
 		return nil, false
 	}
 	return root, true
@@ -575,4 +573,53 @@ func applyRegexToJSONStrings(node any, rule *compiledRule) (any, bool) {
 	default:
 		return node, false
 	}
+}
+
+// MaskUpstreamResponse applies response masking to an already-read upstream
+// response body. Compressed bodies are decompressed first so masking operates
+// on plaintext, and Content-Encoding is stripped because the body is then
+// forwarded uncompressed. An encoding that cannot be decoded fails closed
+// rather than forwarding an unmasked body.
+func MaskUpstreamResponse(masker *RuleMasker, resp *http.Response, body []byte, maxBytes int64) ([]byte, error) {
+	// Header-only masking, or an empty body: the payload is never inspected or
+	// modified, so a compressed response is forwarded untouched.
+	if len(body) == 0 || !masker.HasResponseBodyMasking() {
+		_, err := masker.MaskResponse(resp.Header, nil)
+		return body, err
+	}
+
+	var (
+		encoding = strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+		plain    = body
+
+		decompressed bool
+	)
+
+	switch {
+	case encoding == "" || strings.EqualFold(encoding, "identity"):
+		// Body is already plaintext.
+
+	case strings.EqualFold(encoding, "gzip"):
+		decoded, err := readers.ReadGzipLimited(body, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		plain = decoded
+		decompressed = true
+		// The delivered body is plaintext, so drop the encoding header.
+		resp.Header.Del("Content-Encoding")
+
+	default:
+		return nil, fmt.Errorf("response masking does not support Content-Encoding %q", encoding)
+	}
+
+	masked, err := masker.MaskResponse(resp.Header, plain)
+	if err != nil {
+		return nil, err
+	}
+	if decompressed || !bytes.Equal(masked, plain) {
+		// The upstream checksum no longer describes the delivered body.
+		resp.Header.Del("Content-MD5")
+	}
+	return masked, nil
 }

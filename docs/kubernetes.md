@@ -12,7 +12,7 @@ containers:
   - name: app
     image: my-app
   - name: lightrail
-    image: alserok/lightrail:latest
+    image: ghcr.io/alserok/lightrail:latest   # or pin: :beta-0.0.1
     args: ["--config", "/etc/lightrail/config.yaml"]
     volumeMounts:
       - name: config

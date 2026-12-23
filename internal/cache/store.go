@@ -3,6 +3,8 @@ package cache
 import (
 	"context"
 	"time"
+
+	"github.com/alserok/lightrail/internal/errors"
 )
 
 // Store reads and writes typed entries through a Backend, owning the
@@ -23,7 +25,7 @@ func NewStore(backend Backend) *Store {
 // whether to fail open.
 func (s *Store) Get(ctx context.Context, key string) (Entry, error) {
 	if s == nil || s.backend == nil {
-		return Entry{}, ErrNotFound
+		return Entry{}, errors.ErrNotFound
 	}
 	if ctx == nil {
 		ctx = context.Background()

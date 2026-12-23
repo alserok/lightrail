@@ -7,16 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 )
-
-// ErrNotFound is returned when a key is absent or has expired.
-var ErrNotFound = errors.New("cache: entry not found")
 
 // Backend stores opaque byte values. Implementations must be safe for
 // concurrent use and must honor the TTL passed to Set: a ttl <= 0 means the
