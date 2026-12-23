@@ -5,12 +5,13 @@ package redis
 import (
 	"context"
 	"crypto/tls"
-	"errors"
+	e "errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/alserok/lightrail/internal/errors"
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/alserok/lightrail/internal/cache"
@@ -56,8 +57,8 @@ func New(cfg config.RedisCache) (*Cache, error) {
 func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 	value, err := c.client.Get(ctx, c.prefix+key).Bytes()
 	if err != nil {
-		if errors.Is(err, goredis.Nil) {
-			return nil, cache.ErrNotFound
+		if e.Is(err, goredis.Nil) {
+			return nil, errors.ErrNotFound
 		}
 		return nil, fmt.Errorf("redis get: %w", err)
 	}

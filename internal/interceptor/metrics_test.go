@@ -2,8 +2,6 @@ package interceptor
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,7 +9,6 @@ import (
 
 	"github.com/alserok/lightrail/internal/config"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
-	"github.com/alserok/lightrail/internal/schema/validator"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -63,6 +60,9 @@ func withMetrics(t *testing.T, i *interceptor) func() metricdata.ResourceMetrics
 	}
 }
 
+// metricSum adds the values of every data point of an int64 sum whose
+// attributes contain all wanted key/value pairs. A nil want matches all
+// points, which totals the metric.
 func metricSum(t *testing.T, rm metricdata.ResourceMetrics, name string, want map[string]string) int64 {
 	t.Helper()
 
@@ -77,15 +77,7 @@ func metricSum(t *testing.T, rm metricdata.ResourceMetrics, name string, want ma
 			}
 			var total int64
 			for _, dp := range sum.DataPoints {
-				match := true
-				for k, v := range want {
-					got, ok := dp.Attributes.Value(attribute.Key(k))
-					if !ok || got.AsString() != v {
-						match = false
-						break
-					}
-				}
-				if match {
+				if attrsMatch(dp.Attributes, want) {
 					total += dp.Value
 				}
 			}
@@ -95,9 +87,20 @@ func metricSum(t *testing.T, rm metricdata.ResourceMetrics, name string, want ma
 	return 0
 }
 
+func attrsMatch(set attribute.Set, want map[string]string) bool {
+	for k, v := range want {
+		got, ok := set.Value(attribute.Key(k))
+		if !ok || got.AsString() != v {
+			return false
+		}
+	}
+	return true
+}
+
 // awaitRequests polls until the request counter reaches n. sendHTTP returns as
-// soon as the response is read, which can precede handleHTTP unwinding its
-// deferred timer.done(); waiting keeps assertions off that race.
+// soon as the response is read, which can precede the deferred observer.Done()
+// unwinding; waiting keeps assertions off that race. It returns the gathered
+// metrics so callers can also assert on them.
 func awaitRequests(t *testing.T, gather func() metricdata.ResourceMetrics, n int64) metricdata.ResourceMetrics {
 	t.Helper()
 
@@ -105,26 +108,24 @@ func awaitRequests(t *testing.T, gather func() metricdata.ResourceMetrics, n int
 	var rm metricdata.ResourceMetrics
 	for time.Now().Before(deadline) {
 		rm = gather()
-		var total int64
-		for _, scope := range rm.ScopeMetrics {
-			for _, m := range scope.Metrics {
-				if m.Name != "lightrail.requests" {
-					continue
-				}
-				if sum, ok := m.Data.(metricdata.Sum[int64]); ok {
-					for _, dp := range sum.DataPoints {
-						total += dp.Value
-					}
-				}
-			}
-		}
-		if total >= n {
+		if total := metricSum(t, rm, "lightrail.requests", nil); total >= n {
 			return rm
 		}
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("request counter never reached %d", n)
 	return rm
+}
+
+// assertSingleRequest guards against a regression where several observers
+// record the same request: every inspected request must produce exactly one
+// lightrail.requests point.
+func assertSingleRequest(t *testing.T, rm metricdata.ResourceMetrics, want int64) {
+	t.Helper()
+
+	if got := metricSum(t, rm, "lightrail.requests", nil); got != want {
+		t.Errorf("total requests = %d; want %d (one observer per request)", got, want)
+	}
 }
 
 func TestMetricsAllowedRequest(t *testing.T) {
@@ -139,6 +140,7 @@ func TestMetricsAllowedRequest(t *testing.T) {
 	}
 
 	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
 
 	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
 		"host": "api.example.com", "method": "POST", "result": metricsotel.ResultAllowed,
@@ -149,6 +151,9 @@ func TestMetricsAllowedRequest(t *testing.T) {
 		"host": "api.example.com", "status_class": "2xx",
 	}); got != 1 {
 		t.Errorf("2xx upstream responses = %d; want 1", got)
+	}
+	if got := metricSum(t, rm, "lightrail.policy.failures", nil); got != 0 {
+		t.Errorf("policy failures = %d; want 0 for an allowed request", got)
 	}
 }
 
@@ -164,6 +169,7 @@ func TestMetricsDeniedRequest(t *testing.T) {
 	}
 
 	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
 
 	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
 		"host": "evil.example.com", "result": metricsotel.ResultDenied,
@@ -174,11 +180,6 @@ func TestMetricsDeniedRequest(t *testing.T) {
 		"host": "evil.example.com", "stage": metricsotel.ResultDenied,
 	}); got != 1 {
 		t.Errorf("policy failures = %d; want 1", got)
-	}
-	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
-		"result": metricsotel.ResultAllowed,
-	}); got != 0 {
-		t.Errorf("denied request also counted as allowed: %d", got)
 	}
 }
 
@@ -195,6 +196,8 @@ func TestMetricsSchemaFailure(t *testing.T) {
 	}
 
 	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
+
 	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
 		"host": "api.example.com", "result": metricsotel.ResultSchemaFailed,
 	}); got != 1 {
@@ -222,10 +225,61 @@ func TestMetricsRequestTooLarge(t *testing.T) {
 	}
 
 	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
+
 	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
 		"result": metricsotel.ResultTooLarge,
 	}); got != 1 {
 		t.Errorf("too_large requests = %d; want 1", got)
+	}
+}
+
+func TestMetricsMalformedRequest(t *testing.T) {
+	upstream, _ := startUpstream(t)
+	i := testInterceptor(t, []config.Rule{unvalidatedRule("api.example.com")})
+	gather := withMetrics(t, i)
+
+	resp, body := sendHTTP(t, i, upstream, "garbage\r\n\r\n")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "invalid_request") {
+		t.Fatalf("response = %d %q; want 400 invalid_request", resp.StatusCode, body)
+	}
+
+	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
+
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"result": metricsotel.ResultInvalidRequest,
+	}); got != 1 {
+		t.Errorf("invalid_request outcomes = %d; want 1", got)
+	}
+}
+
+func TestMetricsMaskFailedOnCompressedBody(t *testing.T) {
+	upstream, _ := startUpstream(t)
+	rule := unvalidatedRule("api.example.com")
+	rule.Rule.Masking = []config.MaskRule{{
+		Name:      "mask-credentials",
+		Direction: "both",
+		JSONPaths: []string{"credentials.token"},
+	}}
+	i := testInterceptor(t, []config.Rule{rule})
+	gather := withMetrics(t, i)
+
+	// A compressed body cannot be masked as configured, so the request is
+	// rejected and classified as a masking failure.
+	raw := "POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Encoding: gzip\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"credentials\":{}}"
+	resp, body := sendHTTP(t, i, upstream, raw)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "cannot mask a compressed request body") {
+		t.Fatalf("response = %d %q; want 400 compressed-body rejection", resp.StatusCode, body)
+	}
+
+	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
+
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"result": metricsotel.ResultMaskFailed,
+	}); got != 1 {
+		t.Errorf("mask_failed requests = %d; want 1", got)
 	}
 }
 
@@ -253,17 +307,44 @@ func TestMetricsCacheHitAndMiss(t *testing.T) {
 	}
 
 	rm := awaitRequests(t, gather, 2)
+	assertSingleRequest(t, rm, 2)
+
 	for outcome, want := range map[string]int64{metricsotel.CacheMiss: 1, metricsotel.CacheHit: 1} {
 		if got := metricSum(t, rm, "lightrail.cache.lookups", map[string]string{
 			"host": "api.example.com", "outcome": outcome,
 		}); got != want {
-			t.Errorf("cache lookups %s = %d; want %d", outcome, got, want)
+			t.Errorf("cache lookups outcome=%s = %d; want %d", outcome, got, want)
 		}
 	}
 	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
 		"result": metricsotel.ResultCached,
 	}); got != 1 {
 		t.Errorf("cached requests = %d; want 1", got)
+	}
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"result": metricsotel.ResultAllowed,
+	}); got != 1 {
+		t.Errorf("allowed requests = %d; want 1", got)
+	}
+}
+
+func TestMetricsUpstreamFailure(t *testing.T) {
+	i := testInterceptor(t, []config.Rule{unvalidatedRule("api.example.com")})
+	gather := withMetrics(t, i)
+
+	raw := "GET / HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n"
+	resp, body := sendHTTP(t, i, "127.0.0.1:1", raw)
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(body, "upstream") {
+		t.Fatalf("response = %d %q; want 502 upstream failure", resp.StatusCode, body)
+	}
+
+	rm := awaitRequests(t, gather, 1)
+	assertSingleRequest(t, rm, 1)
+
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"result": metricsotel.ResultUpstreamFailed,
+	}); got != 1 {
+		t.Errorf("upstream_failed requests = %d; want 1", got)
 	}
 }
 
@@ -276,101 +357,4 @@ func TestMetricsDisabledIsSafe(t *testing.T) {
 	if resp, body := sendHTTP(t, i, upstream, raw); resp.StatusCode != http.StatusOK || body != "ok" {
 		t.Fatalf("response = %d %q; want 200 ok", resp.StatusCode, body)
 	}
-}
-
-func TestMetricsUpstreamFailure(t *testing.T) {
-	i := testInterceptor(t, []config.Rule{unvalidatedRule("api.example.com")})
-	gather := withMetrics(t, i)
-
-	raw := "GET / HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n"
-	resp, body := sendHTTP(t, i, "127.0.0.1:1", raw)
-	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(body, "upstream_unreachable") {
-		t.Fatalf("response = %d %q; want 502 upstream_unreachable", resp.StatusCode, body)
-	}
-
-	rm := awaitRequests(t, gather, 1)
-	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
-		"result": metricsotel.ResultUpstreamFailed,
-	}); got != 1 {
-		t.Errorf("upstream_failed requests = %d; want 1", got)
-	}
-}
-
-func TestMetricsMultipleRequestsAccumulate(t *testing.T) {
-	i := testInterceptor(t, []config.Rule{unvalidatedRule("api.example.com")})
-	gather := withMetrics(t, i)
-
-	const n = 3
-	for range n {
-		u, _ := startUpstream(t)
-		raw := "GET / HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n"
-		if resp, _ := sendHTTP(t, i, u, raw); resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d; want 200", resp.StatusCode)
-		}
-	}
-
-	rm := awaitRequests(t, gather, n)
-	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
-		"host": "api.example.com", "method": "GET", "result": metricsotel.ResultAllowed,
-	}); got != n {
-		t.Errorf("accumulated requests = %d; want %d", got, n)
-	}
-}
-
-func TestClassifyError(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"nil", nil, metricsotel.ResultAllowed},
-		{"no matching rule", validator.ErrNoMatchingRule, metricsotel.ResultDenied},
-		{"wrapped no matching rule", fmt.Errorf("match: %w", validator.ErrNoMatchingRule), metricsotel.ResultDenied},
-		{"schema validation", &validator.ValidationError{Host: "example.com", Err: io.ErrUnexpectedEOF}, metricsotel.ResultSchemaFailed},
-		{"body too large", errBodyTooLarge, metricsotel.ResultTooLarge},
-		{"tls not masked", ErrTLSNotMasked, metricsotel.ResultUnsupported},
-		{"masking unsupported protocol", ErrMaskingUnsupportedProtocol, metricsotel.ResultUnsupported},
-		{"generic", io.ErrUnexpectedEOF, metricsotel.ResultUpstreamFailed},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyError(tc.err); got != tc.want {
-				t.Fatalf("classifyError() = %q; want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestRequestTimerFirstFailureWins(t *testing.T) {
-	reader := sdkmetric.NewManualReader()
-	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	prev := otel.GetMeterProvider()
-	otel.SetMeterProvider(provider)
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prev)
-		_ = provider.Shutdown(context.Background())
-	})
-
-	r, err := metricsotel.NewRecorder("test")
-	if err != nil {
-		t.Fatalf("NewRecorder() error = %v", err)
-	}
-
-	timer := newRequestTimer(r, "example.com", http.MethodGet)
-	timer.fail(metricsotel.ResultDenied)
-	// A later, more generic failure must not overwrite the specific reason.
-	timer.fail(metricsotel.ResultUpstreamFailed)
-	timer.succeed(metricsotel.ResultAllowed)
-	timer.done()
-
-	if timer.result != metricsotel.ResultDenied {
-		t.Fatalf("result = %q; want %q (first classification must win)", timer.result, metricsotel.ResultDenied)
-	}
-}
-
-func TestRequestTimerNilSafe(t *testing.T) {
-	var timer *requestTimer
-	timer.fail(metricsotel.ResultDenied)
-	timer.succeed(metricsotel.ResultAllowed)
-	timer.done()
 }

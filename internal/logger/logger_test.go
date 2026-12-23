@@ -43,27 +43,6 @@ func TestNewWritesJSON(t *testing.T) {
 	}
 }
 
-func TestNewTextWritesText(t *testing.T) {
-	var buf bytes.Buffer
-
-	l, err := NewText(&buf, "info")
-	if err != nil {
-		t.Fatalf("NewText() error = %v", err)
-	}
-
-	l.Info("hello", "key", "value")
-
-	out := buf.String()
-	for _, want := range []string{"level=INFO", "msg=hello", "key=value"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("log output %q does not contain %q", out, want)
-		}
-	}
-	if strings.Contains(out, "{") {
-		t.Fatalf("NewText() produced JSON output: %q", out)
-	}
-}
-
 func TestNewFiltersBelowLevel(t *testing.T) {
 	var buf bytes.Buffer
 
@@ -141,7 +120,7 @@ func TestIsSensitive(t *testing.T) {
 
 func TestNewSlogDefaultsAndFormats(t *testing.T) {
 	var jsonBuf bytes.Buffer
-	l, err := NewSlog(&jsonBuf, "", "")
+	l, err := newSlog(&jsonBuf, "", "")
 	if err != nil {
 		t.Fatalf("NewSlog() error = %v", err)
 	}
@@ -151,7 +130,7 @@ func TestNewSlogDefaultsAndFormats(t *testing.T) {
 	}
 
 	var textBuf bytes.Buffer
-	l, err = NewSlog(&textBuf, "warning", "text")
+	l, err = newSlog(&textBuf, "warning", "text")
 	if err != nil {
 		t.Fatalf("NewSlog() error = %v", err)
 	}
@@ -162,16 +141,16 @@ func TestNewSlogDefaultsAndFormats(t *testing.T) {
 }
 
 func TestNewSlogInvalidOptions(t *testing.T) {
-	if _, err := NewSlog(&bytes.Buffer{}, "verbose", "json"); err == nil {
+	if _, err := newSlog(&bytes.Buffer{}, "verbose", "json"); err == nil {
 		t.Fatal("NewSlog() error = nil for invalid level")
 	}
-	if _, err := NewSlog(&bytes.Buffer{}, "info", "xml"); err == nil {
+	if _, err := newSlog(&bytes.Buffer{}, "info", "xml"); err == nil {
 		t.Fatal("NewSlog() error = nil for invalid format")
 	}
 }
 
 func TestNewSlogNilWriter(t *testing.T) {
-	l, err := NewSlog(nil, "info", "json")
+	l, err := newSlog(nil, "info", "json")
 	if err != nil {
 		t.Fatalf("NewSlog(nil) error = %v", err)
 	}
@@ -203,42 +182,6 @@ func TestParseLevel(t *testing.T) {
 
 	if _, err := parseLevel("trace"); err == nil {
 		t.Fatal("parseLevel(\"trace\") error = nil")
-	}
-}
-
-func TestMustNewPanicsOnInvalidLevel(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("MustNew() did not panic")
-		}
-	}()
-	_ = MustNew(&bytes.Buffer{}, "verbose")
-}
-
-func TestMustNewReturnsLogger(t *testing.T) {
-	var buf bytes.Buffer
-	l := MustNew(&buf, "debug")
-	if l == nil {
-		t.Fatal("MustNew() returned nil")
-	}
-	l.Debug("works")
-	if !strings.Contains(buf.String(), "works") {
-		t.Fatalf("MustNew() logger did not write: %s", buf.String())
-	}
-}
-
-func TestFromSlogNilIsNoOp(t *testing.T) {
-	if _, ok := FromSlog(nil).(nopLogger); !ok {
-		t.Fatal("FromSlog(nil) does not return a no-op logger")
-	}
-}
-
-func TestFromSlogWrites(t *testing.T) {
-	var buf bytes.Buffer
-	l := FromSlog(slog.New(slog.NewJSONHandler(&buf, nil)))
-	l.Error("boom", "code", 500)
-	if !strings.Contains(buf.String(), `"msg":"boom"`) {
-		t.Fatalf("FromSlog() logger did not write: %s", buf.String())
 	}
 }
 

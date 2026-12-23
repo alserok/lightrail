@@ -38,7 +38,7 @@ spec:
           image: your-app-image:latest
           # App sends egress normally; redirect rules capture it transparently.
         - name: lightrail
-          image: alserok/lightrail:latest
+          image: ghcr.io/alserok/lightrail:latest   # pin to a release tag in production
           imagePullPolicy: IfNotPresent
           args:
             - "--config"

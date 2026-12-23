@@ -2,10 +2,12 @@ package cache
 
 import (
 	"context"
-	"errors"
+	e "errors"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/alserok/lightrail/internal/errors"
 )
 
 type mapBackend struct {
@@ -20,7 +22,7 @@ func newMapBackend() *mapBackend {
 func (b *mapBackend) Get(_ context.Context, key string) ([]byte, error) {
 	value, ok := b.items[key]
 	if !ok {
-		return nil, ErrNotFound
+		return nil, errors.ErrNotFound
 	}
 	return append([]byte(nil), value...), nil
 }
@@ -65,7 +67,7 @@ func TestStoreRoundTrip(t *testing.T) {
 func TestStoreMissingKey(t *testing.T) {
 	store := NewStore(newMapBackend())
 
-	if _, err := store.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+	if _, err := store.Get(context.Background(), "missing"); !e.Is(err, errors.ErrNotFound) {
 		t.Fatalf("Get(missing) error = %v, want ErrNotFound", err)
 	}
 }
@@ -74,7 +76,7 @@ func TestNilStoreIsSafe(t *testing.T) {
 	ctx := context.Background()
 
 	var nilStore *Store
-	if _, err := nilStore.Get(ctx, "key"); !errors.Is(err, ErrNotFound) {
+	if _, err := nilStore.Get(ctx, "key"); !e.Is(err, errors.ErrNotFound) {
 		t.Fatalf("nil Store Get() error = %v, want ErrNotFound", err)
 	}
 	if err := nilStore.Set(ctx, "key", Entry{}, time.Minute); err != nil {
@@ -85,7 +87,7 @@ func TestNilStoreIsSafe(t *testing.T) {
 	}
 
 	empty := NewStore(nil)
-	if _, err := empty.Get(ctx, "key"); !errors.Is(err, ErrNotFound) {
+	if _, err := empty.Get(ctx, "key"); !e.Is(err, errors.ErrNotFound) {
 		t.Fatalf("nil-backend Get() error = %v, want ErrNotFound", err)
 	}
 	if err := empty.Set(ctx, "key", Entry{}, time.Minute); err != nil {

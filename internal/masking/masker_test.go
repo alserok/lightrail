@@ -2,13 +2,14 @@ package masking
 
 import (
 	"encoding/json"
-	"errors"
+	e "errors"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/errors"
 )
 
 func intPtr(v int) *int       { return &v }
@@ -234,7 +235,7 @@ func TestMaskRequestJSONPathsFailsClosedOnMalformedJSON(t *testing.T) {
 	}
 
 	// Non-empty non-JSON request body must fail closed when json_paths applies.
-	if _, err := masker.MaskRequest(nil, nil, []byte("not json {")); !errors.Is(err, ErrInvalidJSON) {
+	if _, err := masker.MaskRequest(nil, nil, []byte("not json {")); !e.Is(err, errors.ErrInvalidJSON) {
 		t.Fatalf("MaskRequest(invalid JSON) error = %v, want ErrInvalidJSON", err)
 	}
 

@@ -51,7 +51,7 @@ func MustStart(cfg *config.Config) {
 		panic(err)
 	}
 	defer func() {
-		if err := secretRegistry.Close(); err != nil {
+		if err = secretRegistry.Close(); err != nil {
 			l.Error("close secret providers", "error", err)
 		}
 	}()

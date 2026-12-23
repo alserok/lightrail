@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/alserok/lightrail/internal/cache"
+	"github.com/alserok/lightrail/internal/errors"
 )
 
 // pruneInterval bounds how often Set scans for expired entries, so the map
@@ -41,8 +42,9 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 	c.mu.RLock()
 	e, ok := c.items[key]
 	c.mu.RUnlock()
+
 	if !ok {
-		return nil, cache.ErrNotFound
+		return nil, errors.ErrNotFound
 	}
 
 	now := time.Now()
@@ -55,7 +57,7 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 			delete(c.items, key)
 		}
 		c.mu.Unlock()
-		return nil, cache.ErrNotFound
+		return nil, errors.ErrNotFound
 	}
 
 	// Copy so the caller cannot mutate the stored value.

@@ -124,7 +124,14 @@ and Kubernetes stacks.
 
 ## Deploy
 
+Published images live at `ghcr.io/alserok/lightrail` (multi-arch:
+`linux/amd64`, `linux/arm64`). Every push to a `release/*` branch publishes the
+branch suffix as the tag — `release/beta-0.0.1` produces `:beta-0.0.1` and
+`:latest`.
+
 ```bash
+docker pull ghcr.io/alserok/lightrail:latest
+
 # Docker Compose — sidecar plus a sample app
 docker compose -f examples/docker-compose/docker-compose.yml up --build
 

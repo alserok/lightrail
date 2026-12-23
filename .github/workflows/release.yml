@@ -1,0 +1,92 @@
+name: release
+
+# Pushing a release/* branch publishes a container image. Everything after the
+# first "/" in the branch name becomes the image tag, so
+# release/beta-0.0.1 publishes :beta-0.0.1 (and :latest).
+on:
+  push:
+    branches: ['release/**']
+
+permissions:
+  contents: read
+  packages: write # push to ghcr.io with the built-in GITHUB_TOKEN
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+
+  image:
+    name: image
+    needs: quality # never publish an image that fails lint, vet, tests or race
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Derive the image reference from the branch name. Docker tags are more
+      # restrictive than git branch names, so normalise before using them.
+      - name: Derive image and tag from the branch name
+        id: ref
+        run: |
+          set -euo pipefail
+
+          tag="${GITHUB_REF_NAME#release/}"
+          tag="$(printf '%s' "$tag" \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[_.-]+//; s/[_.-]+$//' \
+            | cut -c1-128 \
+            | sed -E 's/^[_.-]+//')"
+          if [ -z "$tag" ]; then
+            echo "::error::branch '${GITHUB_REF_NAME}' yields an empty image tag"
+            exit 1
+          fi
+
+          image="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+
+          {
+            echo "tag=${tag}"
+            echo "image=${image}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Publishing ${image}:${tag}"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.ref.outputs.image }}
+          tags: |
+            type=raw,value=${{ steps.ref.outputs.tag }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=lightrail
+            org.opencontainers.image.description=Egress sidecar for AI agents
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: extra/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify the pushed manifest
+        run: docker buildx imagetools inspect "${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}"

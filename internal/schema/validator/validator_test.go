@@ -2,11 +2,12 @@ package validator
 
 import (
 	"context"
-	"errors"
+	e "errors"
 	"strings"
 	"testing"
 
 	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/errors"
 )
 
 func endpointRule(kind, value string) config.Rule {
@@ -55,7 +56,7 @@ func TestMatchNilTypeMeansExact(t *testing.T) {
 	if _, err := v.Match(context.Background(), Request{Host: "api.example.com"}); err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
-	if _, err := v.Match(context.Background(), Request{Host: "other.example.com"}); !errors.Is(err, ErrNoMatchingRule) {
+	if _, err := v.Match(context.Background(), Request{Host: "other.example.com"}); !e.Is(err, errors.ErrNoMatchingRule) {
 		t.Fatalf("Match() error = %v, want ErrNoMatchingRule", err)
 	}
 }
@@ -69,7 +70,7 @@ func TestMatchWildcard(t *testing.T) {
 		}
 	}
 	for _, host := range []string{"example.com", "example.com.evil", "notexample.com"} {
-		if _, err := v.Match(context.Background(), Request{Host: host}); !errors.Is(err, ErrNoMatchingRule) {
+		if _, err := v.Match(context.Background(), Request{Host: host}); !e.Is(err, errors.ErrNoMatchingRule) {
 			t.Errorf("Match(%q) error = %v, want ErrNoMatchingRule", host, err)
 		}
 	}
@@ -81,7 +82,7 @@ func TestMatchRegexp(t *testing.T) {
 	if _, err := v.Match(context.Background(), Request{Host: "API.example.com"}); err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
-	if _, err := v.Match(context.Background(), Request{Host: "api.example.com.evil"}); !errors.Is(err, ErrNoMatchingRule) {
+	if _, err := v.Match(context.Background(), Request{Host: "api.example.com.evil"}); !e.Is(err, errors.ErrNoMatchingRule) {
 		t.Fatalf("Match() error = %v, want ErrNoMatchingRule", err)
 	}
 }
@@ -108,7 +109,7 @@ func TestMatchPortInEndpoint(t *testing.T) {
 	if _, err := v.Match(context.Background(), Request{Host: "example.com", Port: "8443"}); err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
-	if _, err := v.Match(context.Background(), Request{Host: "example.com", Port: "443"}); !errors.Is(err, ErrNoMatchingRule) {
+	if _, err := v.Match(context.Background(), Request{Host: "example.com", Port: "443"}); !e.Is(err, errors.ErrNoMatchingRule) {
 		t.Fatalf("Match() error = %v, want ErrNoMatchingRule", err)
 	}
 }
@@ -124,7 +125,7 @@ func TestMatchHostWithPort(t *testing.T) {
 func TestMatchNoRules(t *testing.T) {
 	v := mustValidator(t)
 	_, err := v.Match(context.Background(), Request{Host: "example.com"})
-	if !errors.Is(err, ErrNoMatchingRule) {
+	if !e.Is(err, errors.ErrNoMatchingRule) {
 		t.Fatalf("Match() error = %v, want ErrNoMatchingRule", err)
 	}
 }
@@ -134,7 +135,7 @@ func TestMatchCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := v.Match(ctx, Request{Host: "example.com"}); !errors.Is(err, context.Canceled) {
+	if _, err := v.Match(ctx, Request{Host: "example.com"}); !e.Is(err, context.Canceled) {
 		t.Fatalf("Match() error = %v, want context.Canceled", err)
 	}
 }
@@ -163,7 +164,7 @@ func TestValidateSchema(t *testing.T) {
 
 	err = v.Validate(context.Background(), match, Request{Host: "api.example.com", Body: []byte(`{"repo":42}`)})
 	var validationErr *ValidationError
-	if !errors.As(err, &validationErr) {
+	if !e.As(err, &validationErr) {
 		t.Fatalf("Validate(invalid) error = %v, want *ValidationError", err)
 	}
 	if validationErr.RuleIndex != 0 || !strings.Contains(validationErr.Error(), "api.example.com") {
@@ -203,7 +204,7 @@ func TestValidateRejectsTLSWithSchema(t *testing.T) {
 	}
 
 	err = v.Validate(context.Background(), match, Request{Host: "api.example.com", TLS: true, Body: []byte(`{}`)})
-	if !errors.Is(err, ErrTLSNotIntercepted) {
+	if !e.Is(err, errors.ErrTLSNotIntercepted) {
 		t.Fatalf("Validate() error = %v, want ErrTLSNotIntercepted", err)
 	}
 }
