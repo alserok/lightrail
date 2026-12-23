@@ -9,10 +9,10 @@ endif
 .PHONY: build build-cli test test-race vet fmt tidy clean
 
 build:
-	$(GO) build -trimpath -o $(BIN) ./cmd/lightrail/sidecar
+	$(GO) build -trimpath -o $(BIN) ./cmd/lightrail-sidecar
 
 build-cli:
-	$(GO) build -trimpath -o $(CLI) ./cmd/lightrail/cli
+	$(GO) build -trimpath -o $(CLI) ./cmd/lightrail
 
 test:
 	$(GO) test ./...

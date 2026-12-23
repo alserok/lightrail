@@ -8,6 +8,7 @@ import (
 
 	"github.com/alserok/lightrail/internal/config"
 	fileprovider "github.com/alserok/lightrail/internal/providers/secrets/file"
+	"github.com/alserok/lightrail/internal/version"
 )
 
 func main() {
@@ -21,6 +22,8 @@ func main() {
 		configValidate()
 	case "seal":
 		seal()
+	case "version", "--version":
+		fmt.Printf("lightrail %s\n", version.Version)
 	default:
 		usage()
 		os.Exit(2)
@@ -116,4 +119,5 @@ func ioReadAll(in *os.File) ([]byte, error) {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: lightrail config validate --config <path>")
 	fmt.Fprintln(os.Stderr, "       lightrail seal --key-env <ENV> [--output <file>] < plaintext.json")
+	fmt.Fprintln(os.Stderr, "       lightrail version")
 }

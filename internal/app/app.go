@@ -14,10 +14,8 @@ import (
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/providers/tracing/otel"
+	"github.com/alserok/lightrail/internal/version"
 )
-
-// version is overridden at build time with -ldflags "-X ...app.version=v1.2.3".
-var version = "dev"
 
 func MustStart(cfg *config.Config) {
 	logo()
@@ -84,7 +82,7 @@ func MustStart(cfg *config.Config) {
 			}
 		}()
 
-		recorder, err := metricsotel.NewRecorder(version)
+		recorder, err := metricsotel.NewRecorder(version.Version)
 		if err != nil {
 			panic(err)
 		}

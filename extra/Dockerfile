@@ -12,7 +12,7 @@ ARG TARGETARCH=amd64
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags "-s -w" \
-    -o /out/lightrail ./cmd/lightrail/sidecar
+    -o /out/lightrail ./cmd/lightrail-sidecar
 
 FROM gcr.io/distroless/static-debian12:nonroot
 

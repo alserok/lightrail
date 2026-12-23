@@ -4,7 +4,7 @@ Each YAML file is a configuration example for one provider. Validate an
 individual file with:
 
 ```sh
-go run ./cmd/lightrail/cli config validate --config examples/providers/aws.yaml
+go run ./cmd/lightrail config validate --config examples/providers/aws.yaml
 ```
 
 Replace demonstration endpoints, regions, projects, namespaces, and secret
