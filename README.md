@@ -153,6 +153,7 @@ The pod spec and RBAC are in [docs/kubernetes.md](docs/kubernetes.md).
 | [Response caching](docs/caching.md) | Backends, cache keys, failure behaviour |
 | [Secret providers](docs/secret-providers.md) | Reference schemes and injection targets |
 | [Tracing](docs/tracing.md) | OpenTelemetry OTLP export |
+| [Metrics](docs/metrics.md) | OpenTelemetry OTLP push and Prometheus scrape |
 | [Architecture](docs/architecture.md) | Data path and design decisions |
 | [Kubernetes](docs/kubernetes.md) | Manual sidecar injection |
 | [SECURITY.md](SECURITY.md) | Threat model and security notes |
@@ -161,8 +162,8 @@ The pod spec and RBAC are in [docs/kubernetes.md](docs/kubernetes.md).
 
 Works today: transparent Linux capture, SNI-based TLS matching (MITM only for
 hosts you configure), HTTP/1.x request parsing with JSON Schema validation,
-secret brokering, masking, response caching, OpenTelemetry tracing, and manual
-Kubernetes injection.
+secret brokering, masking, response caching, OpenTelemetry tracing and
+metrics, and manual Kubernetes injection.
 
 **Not yet implemented:** HTTP/2, gRPC, SQL, WebSocket.
 

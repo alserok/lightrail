@@ -259,6 +259,175 @@ func TestParseCacheBackends(t *testing.T) {
 	}
 }
 
+func TestMetricsDisabledByDefault(t *testing.T) {
+	cfg, err := Parse([]byte("rules:\n  - endpoint: { value: example.com }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Metrics != nil {
+		t.Fatalf("metrics should be disabled when omitted, got %#v", cfg.Metrics)
+	}
+}
+
+func TestMetricsOTLPDefaults(t *testing.T) {
+	cfg, err := Parse([]byte("metrics: { otlp_endpoint: \"collector:4317\" }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Metrics == nil {
+		t.Fatal("metrics block was dropped")
+	}
+	if cfg.Metrics.ServiceName != "lightrail" {
+		t.Errorf("service_name = %q; want lightrail", cfg.Metrics.ServiceName)
+	}
+	if cfg.Metrics.Interval.Std() != 15*time.Second {
+		t.Errorf("interval = %v; want 15s", cfg.Metrics.Interval.Std())
+	}
+	if !cfg.Metrics.RuntimeEnabled() {
+		t.Error("runtime metrics should default to enabled")
+	}
+	if cfg.Metrics.PrometheusEnabled() {
+		t.Error("prometheus should be disabled unless prometheus_port is set")
+	}
+}
+
+func TestMetricsPrometheusOnly(t *testing.T) {
+	// A scrape endpoint alone is a valid configuration: no collector needed.
+	cfg, err := Parse([]byte("metrics: { prometheus_port: 9090 }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if !cfg.Metrics.PrometheusEnabled() {
+		t.Fatal("prometheus should be enabled")
+	}
+	if cfg.Metrics.PrometheusPath != "/metrics" {
+		t.Errorf("prometheus_path = %q; want /metrics", cfg.Metrics.PrometheusPath)
+	}
+}
+
+func TestMetricsBothExporters(t *testing.T) {
+	cfg, err := Parse([]byte("metrics: { otlp_endpoint: \"collector:4317\", prometheus_port: 9090, insecure: true, interval: \"5s\" }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Metrics.OTLPEndpoint != "collector:4317" || !cfg.Metrics.PrometheusEnabled() {
+		t.Fatalf("metrics = %#v", cfg.Metrics)
+	}
+	if !cfg.Metrics.Insecure {
+		t.Error("insecure should be true")
+	}
+	if cfg.Metrics.Interval.Std() != 5*time.Second {
+		t.Errorf("interval = %v; want 5s", cfg.Metrics.Interval.Std())
+	}
+}
+
+func TestMetricsPrometheusPathNormalization(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"leading slash added", "metrics: { prometheus_port: 9090, prometheus_path: \"prom\" }\n", "/prom"},
+		{"whitespace trimmed", "metrics: { prometheus_port: 9090, prometheus_path: \"  /m  \" }\n", "/m"},
+		{"explicit path kept", "metrics: { prometheus_port: 9090, prometheus_path: \"/internal/m\" }\n", "/internal/m"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if cfg.Metrics.PrometheusPath != tc.want {
+				t.Fatalf("prometheus_path = %q; want %q", cfg.Metrics.PrometheusPath, tc.want)
+			}
+		})
+	}
+}
+
+func TestMetricsRuntimeOptOut(t *testing.T) {
+	cfg, err := Parse([]byte("metrics: { prometheus_port: 9090, include_runtime: false }\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Metrics.RuntimeEnabled() {
+		t.Error("include_runtime: false should disable runtime metrics")
+	}
+}
+
+func TestMetricsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{
+			name: "no exporter configured",
+			doc:  "metrics: {}\n",
+			want: "requires otlp_endpoint or prometheus_port",
+		},
+		{
+			name: "prometheus port collides with egress listener",
+			doc:  "port: 15001\nmetrics: { prometheus_port: 15001 }\n",
+			want: "must differ from port",
+		},
+		{
+			name: "prometheus port out of range",
+			doc:  "metrics: { prometheus_port: 70000 }\n",
+			want: "metrics.prometheus_port must be between 1 and 65535",
+		},
+		{
+			name: "negative prometheus port",
+			doc:  "metrics: { prometheus_port: -1 }\n",
+			want: "metrics.prometheus_port must be between 1 and 65535",
+		},
+		{
+			name: "path with query",
+			doc:  "metrics: { prometheus_port: 9090, prometheus_path: \"/m?x=1\" }\n",
+			want: "must not contain whitespace",
+		},
+		{
+			name: "path with fragment",
+			doc:  "metrics: { prometheus_port: 9090, prometheus_path: \"/m#frag\" }\n",
+			want: "must not contain whitespace",
+		},
+		{
+			name: "non-positive interval",
+			doc:  "metrics: { prometheus_port: 9090, interval: \"-5s\" }\n",
+			want: "interval must be > 0",
+		},
+		{
+			name: "malformed otlp endpoint",
+			doc:  "metrics: { otlp_endpoint: \"http://not a host\" }\n",
+			want: "otlp_endpoint",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.doc))
+			if err == nil {
+				t.Fatalf("Parse() accepted invalid config: %s", tc.doc)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Parse() error = %v; want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMetricsCustomServiceNameAndHeaders(t *testing.T) {
+	doc := "metrics:\n  service_name: lr-prod\n  otlp_endpoint: \"collector:4317\"\n  headers:\n    x-tenant: production\n"
+	cfg, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.Metrics.ServiceName != "lr-prod" {
+		t.Errorf("service_name = %q; want lr-prod", cfg.Metrics.ServiceName)
+	}
+	if cfg.Metrics.Headers["x-tenant"] != "production" {
+		t.Errorf("headers = %#v", cfg.Metrics.Headers)
+	}
+}
+
 func TestRuleDefaults(t *testing.T) {
 	cfg, err := Parse([]byte("rules:\n  - endpoint: { value: example.com }\n"))
 	if err != nil {

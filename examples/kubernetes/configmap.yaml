@@ -73,6 +73,17 @@ data:
     #   insecure: true
     #   sample_ratio: 0.1
 
+    # Optional: enable OpenTelemetry metrics. A metrics block must name at
+    # least one exporter (otlp_endpoint and/or prometheus_port).
+    # prometheus_port must differ from the listener port above.
+    # metrics:
+    #   service_name: lightrail
+    #   otlp_endpoint: otel-collector.monitoring.svc.cluster.local:4317
+    #   insecure: true
+    #   interval: 15s
+    #   prometheus_port: 9090
+    #   include_runtime: true
+
     # Optional: TLS MITM for specific hosts.
     # rules[].rule.mitm_hosts:
     #   - api.example.com

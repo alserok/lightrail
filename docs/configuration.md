@@ -37,6 +37,12 @@ secrets_provider: []
 #   insecure: true
 #   headers: {}
 #   sample_ratio: 0.1
+
+# Optional metrics. At least one exporter is required when the block is set.
+# metrics:
+#   otlp_endpoint: otel-collector:4317
+#   insecure: true
+#   prometheus_port: 9090
 ```
 
 Validate before deploying — the CLI parses strictly, so unknown fields are
@@ -56,6 +62,7 @@ go run ./cmd/lightrail/cli config validate --config examples/config.yaml
 | `rules` | list | no | Routing/validation rules (empty = deny all) |
 | `secrets_provider` | list | no | Secret backend entries |
 | `tracing` | object | no | OpenTelemetry OTLP config |
+| `metrics` | object | no | OpenTelemetry metrics (OTLP push and/or Prometheus scrape) |
 | `cache` | object | no | Response cache backend (defaults to `inmem`) |
 
 ## Rule shape
@@ -129,3 +136,4 @@ Lightrail returns stable JSON errors with the appropriate HTTP status:
 - [Response caching](caching.md)
 - [Secret providers](secret-providers.md)
 - [Tracing](tracing.md)
+- [Metrics](metrics.md)

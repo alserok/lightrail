@@ -91,7 +91,7 @@ func Key(method, host, path, query string, body []byte) string {
 // CacheableMethod reports whether an HTTP method may be served from cache.
 func CacheableMethod(method string) bool {
 	switch strings.ToUpper(method) {
-	case "GET", "HEAD":
+	case http.MethodGet, http.MethodHead:
 		return true
 	default:
 		return false
