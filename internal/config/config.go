@@ -37,7 +37,10 @@ const (
 	defaultMaxConcurrentConnections = 1024
 	defaultMark                     = 1337
 	defaultServiceName              = "lightrail"
+	defaultMetricsPath              = "/metrics"
 )
+
+var defaultMetricsInterval = 15 * time.Second
 
 var (
 	defaultUpstreamTimeout  = 30 * time.Second
@@ -54,6 +57,43 @@ type Config struct {
 	SecretsProvider []SecretsProvider `yaml:"secrets_provider"`
 	Tracing         *TracingProvider  `yaml:"tracing"`
 	Cache           CacheConfig       `yaml:"cache"`
+	Metrics         *MetricsConfig    `yaml:"metrics"`
+}
+
+// MetricsConfig configures OpenTelemetry metric export. It is disabled when
+// omitted. Metrics are pushed over OTLP/gRPC like traces; a Prometheus
+// exposition endpoint can additionally be enabled for pull-based scraping.
+type MetricsConfig struct {
+	// ServiceName identifies this sidecar in exported metrics. Defaults to
+	// "lightrail", matching the tracing provider.
+	ServiceName string `yaml:"service_name,omitempty"`
+	// OTLPEndpoint is the OTLP/gRPC collector address, e.g. "collector:4317".
+	// Required unless prometheus_port is set.
+	OTLPEndpoint string `yaml:"otlp_endpoint,omitempty"`
+	// Insecure disables TLS on the OTLP connection.
+	Insecure bool `yaml:"insecure,omitempty"`
+	// Headers are attached to every OTLP export request.
+	Headers map[string]string `yaml:"headers,omitempty"`
+	// Interval is how often metrics are pushed. Defaults to 15s.
+	Interval Duration `yaml:"interval,omitempty"`
+	// PrometheusPort additionally serves a /metrics endpoint for scraping.
+	// Zero (the default) disables it. Must differ from the egress listener port.
+	PrometheusPort int `yaml:"prometheus_port,omitempty"`
+	// PrometheusPath defaults to /metrics.
+	PrometheusPath string `yaml:"prometheus_path,omitempty"`
+	// IncludeRuntime exports Go runtime metrics (goroutines, GC, memory).
+	// Enabled by default.
+	IncludeRuntime *bool `yaml:"include_runtime,omitempty"`
+}
+
+// RuntimeEnabled reports whether Go runtime metrics are wanted.
+func (m MetricsConfig) RuntimeEnabled() bool {
+	return m.IncludeRuntime == nil || *m.IncludeRuntime
+}
+
+// PrometheusEnabled reports whether a scrape endpoint was requested.
+func (m MetricsConfig) PrometheusEnabled() bool {
+	return m.PrometheusPort != 0
 }
 
 // Supported response cache backends.
@@ -356,6 +396,24 @@ func (c *Config) normalize() {
 		c.Cache.Backend = CacheBackendPebble
 	}
 
+	if c.Metrics != nil {
+		c.Metrics.ServiceName = strings.TrimSpace(c.Metrics.ServiceName)
+		if c.Metrics.ServiceName == "" {
+			c.Metrics.ServiceName = defaultServiceName
+		}
+		c.Metrics.OTLPEndpoint = strings.TrimSpace(c.Metrics.OTLPEndpoint)
+		if c.Metrics.Interval == 0 {
+			c.Metrics.Interval = Duration(defaultMetricsInterval)
+		}
+		c.Metrics.PrometheusPath = strings.TrimSpace(c.Metrics.PrometheusPath)
+		if c.Metrics.PrometheusPath == "" {
+			c.Metrics.PrometheusPath = defaultMetricsPath
+		}
+		if !strings.HasPrefix(c.Metrics.PrometheusPath, "/") {
+			c.Metrics.PrometheusPath = "/" + c.Metrics.PrometheusPath
+		}
+	}
+
 	for i := range c.Rules {
 		rule := &c.Rules[i]
 		if rule.Rule == nil {
@@ -450,6 +508,9 @@ func (c *Config) Validate() error {
 		c.Tracing.validate(v, "tracing")
 	}
 	c.Cache.validate(v)
+	if c.Metrics != nil {
+		c.Metrics.validate(v, "metrics", c.Port)
+	}
 
 	if len(v.Problems) > 0 {
 		return v
@@ -836,6 +897,42 @@ func (c CacheConfig) validate(v *ValidationError) {
 		}
 	default:
 		v.add("cache.backend must be inmem, redis, or pebble (rocks)")
+	}
+}
+
+func (m MetricsConfig) validate(v *ValidationError, prefix string, listenerPort int) {
+	if strings.TrimSpace(m.ServiceName) == "" {
+		v.add("%s.service_name is required", prefix)
+	}
+
+	// At least one export path must exist, otherwise the block is inert and the
+	// operator's intent to monitor is silently unfulfilled.
+	if m.OTLPEndpoint == "" && !m.PrometheusEnabled() {
+		v.add("%s requires otlp_endpoint or prometheus_port", prefix)
+	}
+	if m.OTLPEndpoint != "" {
+		validateEndpoint(v, prefix+".otlp_endpoint", m.OTLPEndpoint)
+	}
+
+	if m.Interval.Std() <= 0 {
+		v.add("%s.interval must be > 0", prefix)
+	}
+
+	if m.PrometheusEnabled() {
+		validatePort(v, prefix+".prometheus_port", m.PrometheusPort)
+
+		// The egress listener speaks raw TCP; serving HTTP on it would corrupt
+		// the data path, so the two ports must be distinct.
+		if m.PrometheusPort == listenerPort {
+			v.add("%s.prometheus_port must differ from port (%d): the egress listener is not an HTTP server", prefix, listenerPort)
+		}
+
+		if !strings.HasPrefix(m.PrometheusPath, "/") {
+			v.add("%s.prometheus_path must start with '/'", prefix)
+		}
+		if strings.ContainsAny(m.PrometheusPath, " \t\r\n?#") {
+			v.add("%s.prometheus_path must not contain whitespace, '?' or '#'", prefix)
+		}
 	}
 }
 

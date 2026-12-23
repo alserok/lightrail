@@ -11,9 +11,13 @@ import (
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/interceptor"
 	"github.com/alserok/lightrail/internal/logger"
+	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/providers/tracing/otel"
 )
+
+// version is overridden at build time with -ldflags "-X ...app.version=v1.2.3".
+var version = "dev"
 
 func MustStart(cfg *config.Config) {
 	logo()
@@ -65,6 +69,32 @@ func MustStart(cfg *config.Config) {
 	}()
 
 	intr.SetSecretResolver(secretRegistry.Resolver())
+
+	if cfg.Metrics != nil {
+		shutdown, err := metricsotel.InitMetrics(ctx, *cfg.Metrics)
+		if err != nil {
+			panic(err)
+		}
+		defer func() {
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer shutdownCancel()
+
+			if err := shutdown(shutdownCtx); err != nil {
+				l.Error("shutdown metrics", "error", err)
+			}
+		}()
+
+		recorder, err := metricsotel.NewRecorder(version)
+		if err != nil {
+			panic(err)
+		}
+		intr.SetMetrics(recorder)
+
+		l.Info("metrics enabled",
+			"otlp_endpoint", cfg.Metrics.OTLPEndpoint,
+			"prometheus", metricsotel.ScrapeAddr(),
+			"interval", cfg.Metrics.Interval.Std())
+	}
 
 	l.Info("starting lightrail sidecar", "port", cfg.Port)
 

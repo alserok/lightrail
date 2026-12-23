@@ -91,3 +91,16 @@ secrets_provider: []
 #   insecure: true
 #   sample_ratio: 0.1
 #   headers: {}
+
+# Metrics are optional, but a metrics block must name at least one exporter.
+# Both can be enabled together: they share one pipeline, so a pushed and a
+# scraped value are always identical.
+# metrics:
+#   service_name: lightrail
+#   otlp_endpoint: otel-collector:4317   # OTLP/gRPC push
+#   insecure: true
+#   interval: 15s
+#   prometheus_port: 9090                # pull endpoint; must differ from port
+#   prometheus_path: /metrics
+#   include_runtime: true                # Go runtime metrics
+#   headers: {}
