@@ -5,7 +5,7 @@ metadata:
 data:
   config.yaml: |
     # Lightrail configuration for Kubernetes deployment.
-    # Validate locally with: lightrail config validate --config config.yaml
+    # Validate locally with: lightrail-sidecar --validate --config config.yaml
     port: 15001
     log_level: info
     throughput:

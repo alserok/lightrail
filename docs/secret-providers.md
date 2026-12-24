@@ -100,11 +100,11 @@ Format: `{"name": "base64(nonce || AES-256-GCM ciphertext)"}`. The key comes
 from `key_env` or `key_file`; base64 keys are decoded, other key material is
 SHA-256-derived to 32 bytes. The secret name is used as GCM associated data.
 
-Create one with the CLI:
+Create one with the sidecar's --seal flag:
 
 ```bash
 echo '{"api-token":"super-secret-value","db-password":"db-secret"}' \
-  | go run ./cmd/lightrail seal --key-env LIGHTRAIL_FILE_KEY \
+  | go run ./cmd/lightrail-sidecar --seal --key-env LIGHTRAIL_FILE_KEY \
     > examples/providers/secrets.enc.json
 ```
 

@@ -1,0 +1,457 @@
+# The agent pod: agent + transparent Lightrail sidecar in one network
+# namespace (every container in a pod shares it), plus init containers that
+# gate startup. This is the Kubernetes equivalent of examples/docker/.
+#
+# Init order matters: everything that talks to the cluster directly runs
+# BEFORE the redirect rules exist. The sidecar container only starts after
+# all init containers complete, so the rules must come last.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lightrail-agent-config
+data:
+  # Mirrors examples/docker/lightrail/config.yaml - keep them in sync.
+  config.yaml: |
+    # Egress policy for the agent demo. Validate locally with:
+    #   go run ./cmd/lightrail-sidecar --validate --config examples/docker/lightrail/config.yaml
+    #
+    # Rules match on the HTTP Host header (plain HTTP) or TLS SNI (HTTPS).
+    # Everything that matches no rule is denied.
+    port: 15001
+    log_level: info
+    throughput:
+      max_concurrent_connections: 64
+    
+    # Response cache in the redis service. Only responses from rules that set
+    # cache_ttl are stored. The sidecar's own dial to redis bypasses the redirect
+    # rules (uid exclusion), so cache traffic never takes a second hop through
+    # policy.
+    cache:
+      backend: redis
+      redis:
+        addr: redis:6379
+    
+    # Secrets come from the vault service (dev server). Only the reference lives
+    # in this file; the Vault token itself is an environment variable on the
+    # sidecar container (VAULT_TOKEN), and the secret value appears nowhere on
+    # disk. Production deployments use kubernetes/jwt/approle auth instead - see
+    # docs/secret-providers.md.
+    secrets_provider:
+      - provider:
+          vault:
+            address: "http://vault:8200"
+            auth:
+              method: token
+              token_env: VAULT_TOKEN
+        bindings:
+          # Every call the agent makes to the MCP tool server leaves with an
+          # Authorization header that Lightrail injected from Vault. The agent
+          # never sees the credential, and neither does its configuration.
+          - name: api-token
+            endpoint: { type: exact, value: mcp }
+            # KV v2 API path and the key within its `data` object.
+            ref: "vault://secret/data/lightrail/api-token#value"
+            inject:
+              header: Authorization
+              prefix: "Bearer "
+    
+    rules:
+      # The agent's LLM backend. In the demo this is the scripted mock speaking
+      # Ollama's /api/chat protocol; the generous timeout leaves room for a real
+      # Ollama model without changing policy.
+      - endpoint:
+          type: exact
+          value: ollama
+        rule:
+          upstream_timeout: 300s
+          max_request_bytes: 1048576
+          max_response_bytes: 33554432
+    
+      # The MCP tool server. Every request body is validated against a JSON-RPC
+      # envelope, so a malformed or non-JSON-RPC call never reaches the tools.
+      # (MCP calls are always POSTs with a body; bodyless requests would fail
+      # schema validation.) Requests also leave with the Vault-injected
+      # Authorization header from the binding above, and PII in tool-call
+      # arguments is redacted before the call leaves - the echo tool makes that
+      # visible, since what it receives is what Lightrail sent.
+      - endpoint:
+          type: exact
+          value: mcp
+        rule:
+          upstream_timeout: 30s
+          max_request_bytes: 1048576
+          max_response_bytes: 8388608
+          masking:
+            - name: mask-pii
+              direction: both
+              pii: [email, credit_card]
+          schema:
+            type: object
+            required: [jsonrpc, method]
+            properties:
+              jsonrpc:
+                const: "2.0"
+              method:
+                type: string
+              id:
+                oneOf:
+                  - type: string
+                  - type: integer
+              params:
+                type: object
+            additionalProperties: true
+    
+      # External targets for the agent's HTTP tool. HTTPS here is plain TLS
+      # passthrough: no mitm_hosts, so the connection stays end-to-end encrypted
+      # and Lightrail only matches on SNI. Responses are cached in Redis for a
+      # minute, so a repeated fetch of the same URL never leaves the box.
+      - endpoint:
+          type: exact
+          value: example.com
+        rule:
+          upstream_timeout: 30s
+          max_request_bytes: 1048576
+          max_response_bytes: 8388608
+          cache_ttl: 60s
+    
+      # No rule for www.example.com on purpose: it resolves to the same address
+      # but matches nothing, so the agent's call to it is denied. Host-level
+      # allowlisting, not IP-level.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-script
+data:
+  # Mirrors examples/docker/agent/agent.py - keep them in sync.
+  agent.py: |
+    #!/usr/bin/env python3
+    """A tiny tool-calling agent.
+    
+    It reasons with an LLM (a real Ollama model or the demo's scripted mock) and
+    uses two kinds of tools:
+    
+      * tools discovered from an MCP server (JSON-RPC over HTTP), and
+      * a built-in "http_get" tool that fetches URLs, like `curl <url>`.
+    
+    The point of the demo is what this file does NOT contain: no proxy
+    environment variables, no sidecar address, nothing that reveals that a
+    Lightrail egress sidecar sits in this network namespace. Every outbound call
+    below is a plain HTTP request; netfilter rules redirect them all into the
+    sidecar, which allows, validates, or denies them per its config.
+    
+    If a tool call is blocked by egress policy, the agent simply sees the
+    rejection as the tool's result - and can tell the user about it.
+    """
+    
+    import json
+    import os
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+    
+    OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
+    MCP_URL = os.environ.get("MCP_URL", "http://mcp:3000")
+    MODEL = os.environ.get("OLLAMA_MODEL", "lightrail-mock")
+    MAX_TURNS = 6
+    
+    DEFAULT_TASK = (
+        "Answer three things, using your tools: "
+        "1) What is the weather in Tokyo? "
+        "2) What is http://example.com/ about? "
+        "3) Try to fetch http://www.example.com/ - if the request is blocked, "
+        "say exactly that instead of guessing."
+    )
+    
+    
+    def post_json(url, payload, timeout):
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode()
+            # Notifications legitimately answer with an empty body (202).
+            return json.loads(body) if body else None
+    
+    
+    def retry(fn, what, attempts=12, delay=2.5):
+        """Retry until the backing service is up; the stack starts in order."""
+        for _ in range(attempts):
+            try:
+                return fn()
+            except Exception as err:  # noqa: BLE001 - demo code, keep it simple
+                print(f"agent: waiting for {what} ({err})", file=sys.stderr, flush=True)
+                time.sleep(delay)
+        raise SystemExit(f"agent: {what} never became ready")
+    
+    
+    def mcp_call(method, params=None, msg_id=None):
+        payload = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        if msg_id is not None:
+            payload["id"] = msg_id
+        return post_json(MCP_URL, payload, timeout=30)
+    
+    
+    def http_get(url):
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            return resp.read(4096).decode("utf-8", "replace")
+    
+    
+    def discover_tools():
+        """Initialize the MCP session and return Ollama-shaped tool definitions."""
+        mcp_call(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "lightrail-demo-agent", "version": "1.0"},
+            },
+            msg_id=1,
+        )
+        mcp_call("notifications/initialized")  # notification: no id, no response body
+    
+        tools = retry(lambda: mcp_call("tools/list", {}, msg_id=2), "the mcp server")
+        definitions = [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "parameters": tool.get("inputSchema", {"type": "object"}),
+                },
+            }
+            for tool in tools["result"]["tools"]
+        ]
+        definitions.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "http_get",
+                    "description": (
+                        "Fetch a URL over HTTP or HTTPS, like `curl <url>`, and "
+                        "return the first bytes of the response body."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "Absolute http:// or https:// URL.",
+                            }
+                        },
+                        "required": ["url"],
+                    },
+                },
+            }
+        )
+        return definitions
+    
+    
+    def run_tool(name, args):
+        """Execute one tool call and return its textual result."""
+        try:
+            if name == "http_get":
+                return http_get(args["url"])
+            result = mcp_call("tools/call", {"name": name, "arguments": args}, msg_id=100)
+            return "\n".join(
+                part.get("text", "") for part in result["result"].get("content", [])
+            )
+        except urllib.error.HTTPError as err:
+            # A non-2xx reply, e.g. Lightrail's 403 egress_denied for a host no
+            # rule allows. Surface it to the model instead of crashing.
+            detail = err.read(300).decode("utf-8", "replace")
+            return f"request blocked: HTTP {err.code} {detail}"
+    
+    
+    def self_check():
+        """Deterministically exercise the egress policy: one valid MCP call and
+        one invalid one.
+    
+        The agent only interprets HTTP status codes and the tool's echo - it
+        still knows nothing about any proxy, makes plain HTTP calls, and would
+        work unchanged if the policy layer were removed.
+        """
+        print("agent: policy self-check (valid + invalid MCP calls)")
+    
+        # A valid call whose arguments carry PII: it must pass JSON-RPC
+        # validation, and the echo tool must receive the arguments already
+        # masked - proving redaction runs before the request leaves.
+        reply = mcp_call(
+            "tools/call",
+            {
+                "name": "echo",
+                "arguments": {
+                    "text": "email jane.doe@example.com, card 4242 4242 4242 4242",
+                },
+            },
+            msg_id=50,
+        )
+        echoed = "\n".join(
+            part.get("text", "") for part in reply["result"].get("content", [])
+        )
+        print(f"agent: valid call reached the tool, echoed back: {echoed}")
+        if "jane.doe" in echoed or "@" in echoed:
+            print("agent: self-check FAILED: PII reached the tool unmasked")
+        else:
+            print("agent: masking ok: PII never reached the tool unmasked")
+    
+        # An invalid call: a body that is not a JSON-RPC envelope must be
+        # rejected before it ever reaches the tools.
+        data = json.dumps({"hello": "world"}).encode()
+        req = urllib.request.Request(
+            MCP_URL, data=data, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                resp.read()
+            print("agent: self-check FAILED: invalid call was forwarded")
+        except urllib.error.HTTPError as err:
+            detail = err.read(200).decode("utf-8", "replace").strip()
+            if "schema_validation_failed" in detail:
+                print(f"agent: invalid call blocked: {detail}")
+            else:
+                print(f"agent: self-check FAILED: unexpected rejection: HTTP {err.code} {detail}")
+    
+    
+    def main():
+        task = os.environ.get("AGENT_TASK") or DEFAULT_TASK
+    
+        print(f"agent: model = {MODEL}")
+        tools = retry(discover_tools, "the mcp server")
+        print(f"agent: tools = {[t['function']['name'] for t in tools]}")
+    
+        self_check()
+    
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a precise agent. Use the provided tools when they "
+                    "help; never invent tool results. If a tool reports a blocked "
+                    "request, report that honestly."
+                ),
+            },
+            {"role": "user", "content": task},
+        ]
+    
+        for turn in range(1, MAX_TURNS + 1):
+            print(f"agent: turn {turn}: asking the model")
+            reply = retry(
+                lambda: post_json(
+                    f"{OLLAMA_URL}/api/chat",
+                    {"model": MODEL, "messages": messages, "tools": tools, "stream": False},
+                    timeout=300,
+                ),
+                "the llm backend",
+            )["message"]
+    
+            calls = reply.get("tool_calls") or []
+            if not calls:
+                print("agent: done\n")
+                print(reply.get("content", "(no content)"))
+                return
+    
+            messages.append(reply)
+            for call in calls:
+                fn = call["function"]
+                name = fn["name"]
+                args = fn.get("arguments") or {}
+                print(f"agent: tool call {name}({args})")
+                result = run_tool(name, args)
+                print(f"agent: tool result: {result[:200]}")
+                messages.append({"role": "tool", "name": name, "content": result})
+    
+        print("agent: stopped: hit the turn limit", file=sys.stderr)
+    
+    
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent
+  labels:
+    app: agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent
+  template:
+    metadata:
+      labels:
+        app: agent
+    spec:
+      initContainers:
+        - name: wait-for-vault
+          image: curlimages/curl:latest
+          command:
+            - sh
+            - -c
+            - until curl -sf http://vault:8200/v1/sys/health >/dev/null; do echo "waiting for vault"; sleep 3; done
+        - name: wait-for-mcp
+          image: curlimages/curl:latest
+          command:
+            - sh
+            - -c
+            - until curl -sf http://mcp:3000/ >/dev/null; do echo "waiting for mcp"; sleep 3; done
+        - name: redirect
+          image: alpine:3.20
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+            runAsUser: 0
+          command:
+            - sh
+            - -c
+            - |
+              apk add --no-cache iptables
+              # Lightrail runs as the distroless nonroot user (65532). Its own
+              # upstream dials must bypass the redirect or they loop back into
+              # the sidecar forever. The agent runs as a different uid.
+              iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN
+              iptables -t nat -A OUTPUT -o lo -j RETURN
+              iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
+              # Everything else the agent sends counts as egress: capture it.
+              iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001
+              echo "lightrail redirect rules installed"
+      containers:
+        - name: lightrail
+          image: ghcr.io/alserok/lightrail:latest   # pin to a release tag in production
+          args: ["--config", "/etc/lightrail/config.yaml"]
+          env:
+            # Dev-mode Vault token for token auth in the config. Production
+            # uses kubernetes, jwt, or approle auth - see docs/secret-providers.md.
+            - name: VAULT_TOKEN
+              value: root
+          volumeMounts:
+            - name: config
+              mountPath: /etc/lightrail
+              readOnly: true
+        - name: agent
+          image: python:3.12-slim
+          command: ["python", "-u", "/agent.py"]
+          env:
+            - name: OLLAMA_URL
+              value: http://ollama:11434
+            - name: MCP_URL
+              value: http://mcp:3000
+            - name: OLLAMA_MODEL
+              value: lightrail-mock
+          volumeMounts:
+            - name: script
+              mountPath: /agent.py
+              subPath: agent.py
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: lightrail-agent-config
+        - name: script
+          configMap:
+            name: agent-script

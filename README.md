@@ -90,14 +90,21 @@ matching toolchain for you) and a Linux environment for transparent
 interception — a pod, a VM, a container, or WSL2. On macOS and Windows, run it
 through Docker.
 
-Install the CLI straight into your `GOBIN` (default
-`$(go env GOPATH)/bin`):
+Lightrail ships as a **single binary** — no separate CLI. It runs as the
+transparent sidecar by default; the offline operations are flags on the same
+binary, so the container image is all you ever deploy:
 
 ```bash
-go install github.com/alserok/lightrail/cmd/lightrail@latest
+# Validate a config with the exact checks startup enforces
+go run ./cmd/lightrail-sidecar --validate --config examples/configs/config.yaml
 
-lightrail version
-lightrail config validate --config examples/config.yaml
+# Same thing through the published image, works from any OS
+docker run --rm -v "${PWD}/examples/configs/config.yaml:/c.yaml:ro" \
+  ghcr.io/alserok/lightrail:latest --validate --config /c.yaml
+
+# Seal secrets for the encrypted-file provider (key via env or file)
+echo '{"api-token":"plaintext"}' | go run ./cmd/lightrail-sidecar \
+  --seal --key-env LIGHTRAIL_FILE_KEY > secrets.enc.json
 ```
 
 Your first rule is a few lines:
@@ -120,7 +127,9 @@ rules:
 
 Everything else is optional. [`examples/`](examples/) ships ready-to-validate
 configs for every secret provider, a deny-all starter, and full Docker Compose
-and Kubernetes stacks.
+and Kubernetes stacks — including an [agent demo](examples/docker/) with a
+mock Ollama-compatible LLM, MCP and curl tools, Vault-brokered secrets, and
+Redis caching behind a transparent sidecar the agent knows nothing about.
 
 ## Deploy
 
@@ -132,10 +141,14 @@ branch suffix as the tag — `release/beta-0.0.1` produces `:beta-0.0.1` and
 ```bash
 docker pull ghcr.io/alserok/lightrail:latest
 
-# Docker Compose — sidecar plus a sample app
-docker compose -f examples/docker-compose/docker-compose.yml up --build
+# AI agent with a mock Ollama-compatible LLM + MCP + curl tools, Vault secrets
+# and Redis caching, behind a transparent sidecar (the agent has no idea any of it exists)
+docker compose -f examples/docker/docker-compose.yml up
 
-# Kubernetes — manual sidecar injection, no webhook or operator
+# Same agent demo on Kubernetes: mock LLM + MCP + Vault + Redis + sidecar
+kubectl apply -f examples/kubernetes/agent/
+
+# Kubernetes — minimal manual sidecar injection, no webhook or operator
 kubectl apply -f examples/kubernetes/serviceaccount.yaml
 kubectl apply -f examples/kubernetes/configmap.yaml
 kubectl apply -f examples/kubernetes/deployment.yaml
@@ -171,7 +184,7 @@ metrics, and manual Kubernetes injection.
 - Secret values never appear in configuration; only references do.
 - Injection is fail-closed: a missing or empty secret blocks the request.
 - Secrets are redacted from structured logs.
-- Config is strictly validated at startup (`lightrail config validate`).
+- Config is strictly validated at startup (`lightrail-sidecar --validate --config …` runs the same checks pre-deploy).
 - One binary, no control plane — configuration travels through GitOps/CI.
 
 See [SECURITY.md](SECURITY.md) for the full model and threat notes.

@@ -196,7 +196,7 @@ func (i *interceptor) Run(ctx context.Context) error {
 			continue
 		}
 
-		i.l.Info("accepted connection", "remote", client.RemoteAddr())
+		i.l.Info("accepted connection", "remote", client.RemoteAddr().String())
 
 		// Add enqueues without waiting, so the accept loop keeps serving while
 		// connectionPool workers handle connections concurrently. The span must

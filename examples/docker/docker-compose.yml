@@ -1,0 +1,189 @@
+# AI agent demo with a mock LLM, curl and MCP tools, behind a transparent
+# Lightrail egress sidecar.
+#
+# The agent shares the sidecar's network namespace and knows NOTHING about it:
+# no proxy variables, no special ports, no sidecar-aware code. Netfilter rules
+# installed in the shared namespace silently route every outbound TCP
+# connection into Lightrail's listener, where policy decides what may leave:
+#
+#   ollama       -> allowed (the agent's LLM backend, a scripted mock speaking
+#                   Ollama's /api/chat protocol: no model download needed)
+#   mcp          -> allowed, JSON-RPC envelope schema-validated, and every
+#                   call leaves with a Bearer token Lightrail injected from
+#                   the Vault dev server (the agent never sees it)
+#   example.com  -> allowed, TLS passthrough (no MITM configured), responses
+#                   cached in Redis for 60s
+#   anything else-> denied (403 egress_denied) - including www.example.com,
+#                   which resolves fine but matches no rule
+#
+# Linux only: the transparent path needs iptables + SO_ORIGINAL_DST.
+#
+#   docker compose -f examples/docker/docker-compose.yml up
+services:
+  # Deterministic mock LLM speaking Ollama's /api/chat protocol. The agent is
+  # unchanged (it still "talks to Ollama"), but there is no 2 GB model
+  # download and no inference: the mock scripts the tool calls the demo needs.
+  # Static address so the agent's hosts file stays valid across restarts.
+  ollama:
+    image: python:3.12-slim
+    networks:
+      agent-net:
+        ipv4_address: 172.28.0.10
+    volumes:
+      - ./ollama/server.py:/server.py:ro
+    command: ["python", "/server.py"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags')
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # A minimal MCP tool server speaking JSON-RPC over plain HTTP.
+  # Static address for the same reason as ollama above.
+  mcp:
+    image: python:3.12-slim
+    networks:
+      agent-net:
+        ipv4_address: 172.28.0.11
+    volumes:
+      - ./mcp/server.py:/server.py:ro
+    command: ["python", "/server.py"]
+
+  # HashiCorp Vault in dev mode: in-memory, unsealed, no persistence. It
+  # exists only to demonstrate secret brokering - never run dev mode in
+  # production. The root token below is the dev token, defined right here
+  # and used only inside this stack.
+  vault:
+    image: hashicorp/vault:1.17
+    networks:
+      - agent-net
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_DEV_ROOT_TOKEN_ID: root
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    command: ["server", "-dev"]
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: seeds the secret Lightrail brokers into MCP calls. The value
+  # below is demo data; in a real deployment it would never appear in a
+  # checked-in file.
+  vault-seed:
+    image: hashicorp/vault:1.17
+    networks:
+      - agent-net
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: root
+    entrypoint: ["vault", "kv", "put", "secret/lightrail/api-token", "value=demo-api-token-value"]
+
+  # Shared response cache for rules that set cache_ttl.
+  redis:
+    image: redis:7-alpine
+    networks:
+      - agent-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # The transparent egress sidecar. It OWNS the network namespace the agent
+  # lives in, so redirect rules installed into that namespace apply to the
+  # agent's traffic while the agent stays completely unaware. Its own dials
+  # to vault and redis bypass the redirect (uid exclusion), so they go
+  # direct.
+  lightrail:
+    build:
+      context: ../..
+      dockerfile: extra/Dockerfile
+    image: lightrail:latest
+    networks:
+      - agent-net
+    depends_on:
+      vault-seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./lightrail/config.yaml:/etc/lightrail/config.yaml:ro
+    environment:
+      # Dev-mode Vault token for the token auth method in the config. Real
+      # deployments use kubernetes/jwt/approle auth instead.
+      VAULT_TOKEN: root
+    command: ["--config", "/etc/lightrail/config.yaml"]
+
+  # One-shot: installs the redirect rules in lightrail's network namespace,
+  # then exits. Runs before the agent starts.
+  redirect:
+    image: alpine:3.20
+    network_mode: service:lightrail
+    depends_on:
+      - lightrail
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - |
+        apk add --no-cache iptables
+        # Lightrail runs as the distroless nonroot user (65532). Its own
+        # upstream dials must bypass the redirect or they would loop back
+        # into the sidecar forever. The agent runs as a different uid, so
+        # only its traffic is captured.
+        iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN
+        # Loopback and DNS stay direct.
+        iptables -t nat -A OUTPUT -o lo -j RETURN
+        iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
+        # Everything else the agent sends counts as egress: capture it.
+        iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001
+        echo "lightrail redirect rules installed"
+
+  # The AI agent: reasons with an LLM (the mock Ollama-compatible server),
+  # discovers and calls MCP tools, and can fetch URLs with an HTTP tool. Note
+  # what is NOT here: no HTTP_PROXY, no HTTPS_PROXY, no NO_PROXY, no sidecar
+  # address anywhere. Plain HTTP calls.
+  #
+  # The static /etc/hosts exists because containers sharing another
+  # container's network namespace cannot use Docker's embedded name
+  # resolution - only network members get that. External names (example.com)
+  # still resolve normally through the nameserver. External DNS keeps working
+  # because the redirect rules only capture TCP, and DNS queries are UDP.
+  agent:
+    image: python:3.12-slim
+    network_mode: service:lightrail
+    depends_on:
+      lightrail:
+        condition: service_started
+      redirect:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      MCP_URL: http://mcp:3000
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-lightrail-mock}
+      AGENT_TASK: ${AGENT_TASK:-}
+    volumes:
+      - ./agent/agent.py:/agent.py:ro
+      - ./agent/hosts:/etc/hosts:ro
+    command: ["python", "-u", "/agent.py"]
+
+networks:
+  agent-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

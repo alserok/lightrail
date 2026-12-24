@@ -48,7 +48,11 @@ func GetOriginalDestination(conn *net.TCPConn) (string, error) {
 			return
 		}
 
-		family := binary.BigEndian.Uint16(sockaddr[0:2])
+		// sin_family is a host-byte-order field (unlike sin_port and the
+		// address), so it must be read with the native endianness: reading it
+		// big-endian turns AF_INET (2) into 0x0200 = 512 on little-endian
+		// machines and rejects every redirected connection.
+		family := binary.NativeEndian.Uint16(sockaddr[0:2])
 		if family != unix.AF_INET {
 			controlErr = fmt.Errorf("unsupported address family %d", family)
 			return

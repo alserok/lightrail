@@ -24,11 +24,17 @@ spec:
             - sh
             - -c
             - |
-              # Redirect outbound TCP (except DNS) to Lightrail's listener.
+              # alpine does not ship iptables; install it first (or use an
+              # image that has it preinstalled).
+              apk add --no-cache iptables
+              # Lightrail runs as the distroless nonroot user (65532). Its own
+              # upstream dials must bypass the redirect or they loop back into
+              # the sidecar forever. Run the app under a different uid.
+              iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN
+              iptables -t nat -A OUTPUT -o lo -j RETURN
               iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
-              iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-port 15001
-              # Save rules so they persist (best-effort).
-              iptables-save > /dev/null 2>&1 || true
+              # Every other outbound TCP connection is egress: capture it.
+              iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001
           securityContext:
             capabilities:
               add: ["NET_ADMIN"]

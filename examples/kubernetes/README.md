@@ -4,6 +4,11 @@ This example deploys Lightrail as a manual sidecar injection in Kubernetes.
 Traffic is transparently intercepted using netfilter redirect rules installed
 by an init container.
 
+For the full demo stack — an AI agent with a mock Ollama-compatible LLM, MCP
+tools, Vault-brokered secrets, Redis caching, schema validation and masking
+behind the sidecar — see [agent/](agent/). The files below are the minimal
+"your app + sidecar" template.
+
 ## How it works
 
 1. **Init container** (`lightrail-redirect`) installs iptables/nftables rules

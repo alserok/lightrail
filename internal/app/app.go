@@ -77,7 +77,7 @@ func MustStart(cfg *config.Config) {
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer shutdownCancel()
 
-			if err := shutdown(shutdownCtx); err != nil {
+			if err = shutdown(shutdownCtx); err != nil {
 				l.Error("shutdown metrics", "error", err)
 			}
 		}()
@@ -86,6 +86,7 @@ func MustStart(cfg *config.Config) {
 		if err != nil {
 			panic(err)
 		}
+
 		intr.SetMetrics(recorder)
 
 		l.Info("metrics enabled",

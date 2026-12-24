@@ -45,11 +45,11 @@ secrets_provider: []
 #   prometheus_port: 9090
 ```
 
-Validate before deploying — the CLI parses strictly, so unknown fields are
+Validate before deploying - the parser is strict, so unknown fields are
 errors rather than silent typos:
 
 ```bash
-go run ./cmd/lightrail config validate --config examples/config.yaml
+go run ./cmd/lightrail-sidecar --validate --config examples/configs/config.yaml
 ```
 
 ## Top-level fields
@@ -58,7 +58,7 @@ go run ./cmd/lightrail config validate --config examples/config.yaml
 |---|---|---|---|
 | `port` | int | yes | Listener port |
 | `log_level` | string | no | `debug`, `info`, `warn`, `error` |
-| `throughput` | object | yes | Concurrency limits (`max_concurrent_connections`) |
+| `throughput` | object | no | Concurrency limits (`max_concurrent_connections`; defaults apply when omitted) |
 | `rules` | list | no | Routing/validation rules (empty = deny all) |
 | `secrets_provider` | list | no | Secret backend entries |
 | `tracing` | object | no | OpenTelemetry OTLP config |
@@ -98,7 +98,7 @@ rules:
 `mitm_hosts` lists hostnames for which TLS should be intercepted (MITM).
 Requires `mitm_ca_cert` and `mitm_ca_key` paths to a CA certificate/key pair.
 Both files are read and verified when the sidecar starts (not by
-`lightrail config validate`, which only parses the file), and Lightrail refuses
+`lightrail-sidecar --validate`, which only parses the file), and Lightrail refuses
 to start if either is wrong:
 
 - **The certificate must be a CA.** It has to carry the `CA:TRUE` basic
