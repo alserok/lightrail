@@ -8,6 +8,12 @@ import (
 	"github.com/alserok/lightrail/internal/schema/validator"
 )
 
+type RequestObserver interface {
+	Done()
+	Fail(err error)
+	Succeed(result string)
+}
+
 func NewRequestObserver(m *Recorder, host, method string) *requestObserver {
 	return &requestObserver{m: m, host: host, method: method, start: time.Now()}
 }
@@ -79,6 +85,8 @@ func classifyError(err error) string {
 		return ResultTooLarge
 	case e.Is(err, errors.ErrMaskingFailed):
 		return ResultMaskFailed
+	case e.Is(err, errors.ErrSecretResolutionFailed):
+		return ResultSecretFailed
 	case e.Is(err, errors.ErrTLSNotMasked),
 		e.Is(err, errors.ErrMaskingUnsupportedProtocol),
 		e.Is(err, errors.ErrTLSNotIntercepted),

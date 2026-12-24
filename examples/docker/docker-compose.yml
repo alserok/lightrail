@@ -16,7 +16,8 @@
 #   anything else-> denied (403 egress_denied) - including www.example.com,
 #                   which resolves fine but matches no rule
 #
-# Linux only: the transparent path needs iptables + SO_ORIGINAL_DST.
+# Linux only: the transparent path needs nftables (installed by the sidecar
+# binary's --install-redirect mode) + SO_ORIGINAL_DST.
 #
 #   docker compose -f examples/docker/docker-compose.yml up
 services:
@@ -126,30 +127,24 @@ services:
     command: ["--config", "/etc/lightrail/config.yaml"]
 
   # One-shot: installs the redirect rules in lightrail's network namespace,
-  # then exits. Runs before the agent starts.
+  # then exits. Runs before the agent starts. It uses the same Lightrail image
+  # in --install-redirect mode (nftables over netlink: no shell, no iptables
+  # package), running as root only for the privileged install; the sidecar
+  # itself keeps running as the image's unprivileged nonroot user (65532).
   redirect:
-    image: alpine:3.20
+    build:
+      context: ../..
+      dockerfile: extra/Dockerfile
+    image: lightrail:latest
+    user: "0:0"
     network_mode: service:lightrail
     depends_on:
       - lightrail
     cap_add:
       - NET_ADMIN
-    command:
-      - sh
-      - -c
-      - |
-        apk add --no-cache iptables
-        # Lightrail runs as the distroless nonroot user (65532). Its own
-        # upstream dials must bypass the redirect or they would loop back
-        # into the sidecar forever. The agent runs as a different uid, so
-        # only its traffic is captured.
-        iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN
-        # Loopback and DNS stay direct.
-        iptables -t nat -A OUTPUT -o lo -j RETURN
-        iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
-        # Everything else the agent sends counts as egress: capture it.
-        iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001
-        echo "lightrail redirect rules installed"
+    volumes:
+      - ./lightrail/config.yaml:/etc/lightrail/config.yaml:ro
+    command: ["--install-redirect", "--config", "/etc/lightrail/config.yaml"]
 
   # The AI agent: reasons with an LLM (the mock Ollama-compatible server),
   # discovers and calls MCP tools, and can fetch URLs with an HTTP tool. Note
@@ -160,7 +155,7 @@ services:
   # container's network namespace cannot use Docker's embedded name
   # resolution - only network members get that. External names (example.com)
   # still resolve normally through the nameserver. External DNS keeps working
-  # because the redirect rules only capture TCP, and DNS queries are UDP.
+  # because DNS queries (port 53) are exempt from the redirect and UDP reject.
   agent:
     image: python:3.12-slim
     network_mode: service:lightrail

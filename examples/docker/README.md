@@ -13,21 +13,38 @@ responses in Redis — the agent knows about none of it.
   ┌────────────────────────────────────────────────────────────┐
   │                                                            │
   │  agent ──HTTP──▶ ollama:11434   ┐                          │
-  │  agent ──HTTP──▶ mcp:3000       ├── iptables REDIRECT ──▶ lightrail:15001
+  │  agent ──HTTP──▶ mcp:3000       ├── nftables redirect ──▶ lightrail:15001
   │  agent ──HTTP──▶ example.com:80 ┘         (policy: allow / validate / deny)
   │                                                            │
   └────────────────────────────────────────────────────────────┘
 ```
 
 The `lightrail` service owns the network namespace; the `agent` joins it with
-`network_mode: service:lightrail`. A one-shot `redirect` service installs
-netfilter rules into that namespace:
+`network_mode: service:lightrail`. A one-shot `redirect` service reuses the
+same distroless Lightrail image with `--install-redirect`, running as root only
+for that step. The binary programs the namespace with pure-Go nftables over
+netlink — no shell, no `iptables` package — and exits; the sidecar keeps running
+as uid `65532`:
 
 ```sh
-iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN  # sidecar's own dials
-iptables -t nat -A OUTPUT -o lo -j RETURN
-iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN           # DNS stays direct
-iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001   # everything else
+lightrail-sidecar --install-redirect --config /etc/lightrail/config.yaml
+```
+
+That single `--install-redirect` command replaces a separate script. The
+`inet lightrail` nftables table covers IPv4 and IPv6 together:
+
+```text
+# TCP: everything except the sidecar's own dials, loopback and DNS is
+# redirected to Lightrail's transparent listener (SO_ORIGINAL_DST preserves
+# the original destination).
+exempt: skuid 65532 (sidecar's own dials) | oifname "lo" | dport 53
+redirect all other output TCP to port 15001
+
+# UDP: reject QUIC/HTTP3 so HTTP/3-capable clients fall back to TCP. Loopback
+# stays reachable because Docker's embedded DNS DNATs resolver queries to a
+# random loopback port before the filter table sees them.
+exempt: skuid 65532 | oifname "lo" | dport 53
+reject all other output UDP (ICMP/ICMPv6 port unreachable)
 ```
 
 Lightrail reads the pre-redirect destination with `SO_ORIGINAL_DST` and
@@ -37,9 +54,10 @@ itself — the distroless image runs as uid 65532, the agent does not. The
 sidecar's dials to Vault and Redis are its own traffic, so they too bypass
 the redirect and go direct.
 
-**Linux only** — the transparent path needs iptables and `SO_ORIGINAL_DST`.
-On macOS/Windows, run the stack inside a Linux VM (Docker Desktop's WSL2
-backend works).
+**Linux only** — the transparent path needs kernel nftables support (used by
+`--install-redirect`), `NET_ADMIN` for that one-shot step, and
+`SO_ORIGINAL_DST`. On macOS/Windows, run the stack inside a Linux VM (Docker
+Desktop's WSL2 backend works).
 
 ## Run it
 
@@ -49,9 +67,13 @@ docker compose -f examples/docker/docker-compose.yml up
 
 No model download and no inference: the `ollama` service is a small scripted
 stand-in that speaks Ollama's wire protocol (the agent still POSTs
-`/api/chat` and follows `tool_calls`). It deterministically asks for four demo
-tool calls — including the same `http://example.com/` URL twice, so the second
-call exercises the Redis response cache — then summarises their results. The
+`/api/chat` and follows `tool_calls`). The mock supports `stream: true` and
+answers with paced NDJSON chunks, so you can also point a streaming client
+(such as LangChain's `ChatOllama`) at `http://ollama:11434` and watch tokens
+arrive incrementally through Lightrail. The base demo's agent uses
+`stream: false` and deterministically asks for four mock tool calls —
+including the same `http://example.com/` URL twice, so the second call
+exercises the Redis response cache — then summarises their results. The
 whole loop finishes in about a second.
 
 To use a real Ollama model instead, swap the `ollama` service for the real
@@ -140,7 +162,7 @@ docker compose -f examples/docker/docker-compose.yml logs lightrail
 |---|---|
 | `ollama` | Allowed; the agent's LLM backend (mock Ollama, same timeout budget as a real model) |
 | `mcp` | Allowed; JSON-RPC 2.0 envelope validated; PII masked in both directions; `Authorization: Bearer …` injected from Vault |
-| `example.com` | Allowed; HTTPS passes through as plain TLS; responses cached in Redis for 60s |
+| `example.com` | Allowed; the demo fetches it over plain HTTP (HTTPS to a host without `mitm_hosts` passes through as plain TLS); responses cached in Redis for 60s |
 | anything else | **Denied** |
 
 ## Secrets and cache
@@ -160,18 +182,23 @@ docker compose -f examples/docker/docker-compose.yml logs lightrail
 
 | Path | Role |
 |---|---|
-| `docker-compose.yml` | The stack; `redirect` installs the netfilter rules |
+| `docker-compose.yml` | The stack; `redirect` runs `lightrail --install-redirect` to install the nftables rules |
 | `lightrail/config.yaml` | Egress policy (validate with `go run ./cmd/lightrail-sidecar --validate --config …`) |
 | `mcp/server.py` | Minimal MCP tool server (JSON-RPC over HTTP, stdlib only) |
-| `ollama/server.py` | Deterministic mock LLM speaking Ollama's `/api/chat` protocol (stdlib only); fetches `example.com` twice to exercise the Redis cache |
+| `ollama/server.py` | Deterministic mock LLM speaking Ollama's `/api/chat` protocol (stdlib only), with `stream: true` NDJSON streaming; the demo fetches `example.com` twice to exercise the Redis cache |
 | `agent/agent.py` | The agent: LLM chat loop + MCP tools + `http_get` |
 | `agent/hosts` | Static name resolution for the agent (see the note below) |
 
 `agent/hosts` exists because containers that share another container's network
 namespace — as the agent shares the sidecar's — do not get Docker's embedded
 container-name DNS. External names still resolve normally: the redirect rules
-capture TCP only, and DNS queries are UDP. In Kubernetes this file is
-unnecessary; the pod's cluster DNS serves the shared namespace.
+capture TCP only, and DNS queries are UDP (loopback and port 53 are exempt from
+the UDP reject). In Kubernetes this file is unnecessary; the pod's cluster DNS
+serves the shared namespace.
+
+For a stack that runs the **real** LangChain and LangGraph SDKs
+(`ChatOpenAI` over TLS with MITM inspection, `ChatOllama` NDJSON streaming, and
+a LangGraph tool loop), see [`examples/langchain/`](../langchain/).
 
 ## Tear down
 

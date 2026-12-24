@@ -26,9 +26,10 @@ startup:
 
 1. `wait-for-vault`, `wait-for-mcp` — poll the services directly (before any
    redirect rules exist).
-2. `redirect` — installs the iptables rules **last**, because the sidecar
-   container only starts after every init container completes: rules first
-   would send the waiting traffic into a listener that does not exist yet.
+2. `redirect` — runs the same Lightrail image with `--install-redirect` and
+   installs the nftables rules **last**, because the sidecar container only
+   starts after every init container completes: rules first would send the
+   waiting traffic into a listener that does not exist yet.
 
 There is no model pull Job or PVC: the `ollama` service is a small scripted
 stand-in speaking Ollama's wire protocol, so startup is just Vault, Redis,
@@ -94,10 +95,15 @@ changes.
   a local build instead: `docker build -f extra/Dockerfile -t lightrail:dev .`
   then load it into your cluster (`kind load docker-image lightrail:dev`,
   `minikube image load lightrail:dev`) and update the image in `agent.yaml`.
-- Redirect rules require the init container to run as root with `NET_ADMIN`;
-  everything else runs unprivileged (Lightrail is distroless nonroot, uid
-  65532 — which is also what keeps its own upstream dials out of the
-  redirect).
+- The `redirect` init container runs Lightrail with `--install-redirect` as
+  root with `NET_ADMIN`; everything else runs unprivileged (Lightrail is
+  distroless nonroot, uid 65532 — which is also what keeps its own upstream
+  dials out of the redirect). The binary installs a single `inet lightrail`
+  nftables table over netlink (no shell or `iptables` package), covering IPv4
+  and IPv6: TCP goes to Lightrail, non-DNS UDP is rejected so QUIC/HTTP3 falls
+  back to TCP, and loopback is exempt because Docker-style DNS rewrites use it.
+  For a real-SDK LangChain/LangGraph variant (Docker-only), see
+  [`examples/langchain/`](../../langchain/).
 
 ## Tear down
 

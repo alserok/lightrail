@@ -3,18 +3,25 @@
 package remote
 
 import (
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// originalDestination reads the pre-redirect destination from the socket with
-// SO_ORIGINAL_DST. Only IPv4 sockaddr_in values are currently supported.
+const (
+	// soOriginalDst is SO_ORIGINAL_DST (netfilter_ipv4.h). The IPv6 option
+	// IP6T_SO_ORIGINAL_DST has the same numeric value.
+	soOriginalDst = 80
+	// sockaddrStorageLen covers both sockaddr_in (16) and sockaddr_in6 (28).
+	sockaddrStorageLen = 128
+)
+
+// GetOriginalDestination reads the pre-redirect destination from the socket
+// with SO_ORIGINAL_DST. Both IPv4 and IPv6 redirected sockets are supported:
+// IPv4 uses the SOL_IP socket option, IPv6 uses SOL_IPV6 (which returns a
+// sockaddr_in6 on kernels that redirect IPv6 via ip6tables).
 func GetOriginalDestination(conn *net.TCPConn) (string, error) {
 	rawConn, err := conn.SyscallConn()
 	if err != nil {
@@ -27,40 +34,40 @@ func GetOriginalDestination(conn *net.TCPConn) (string, error) {
 	)
 
 	err = rawConn.Control(func(fd uintptr) {
-		var sockaddr [16]byte // sizeof(struct sockaddr_in)
-		size := uint32(len(sockaddr))
+		levels := []int{unix.SOL_IP, unix.SOL_IPV6}
+		var lastErr error
 
-		_, _, errno := unix.Syscall6(
-			unix.SYS_GETSOCKOPT,
-			fd,
-			uintptr(unix.SOL_IP),
-			uintptr(unix.SO_ORIGINAL_DST),
-			uintptr(unsafe.Pointer(&sockaddr[0])),
-			uintptr(unsafe.Pointer(&size)),
-			0,
-		)
-		if errno != 0 {
-			controlErr = errno
+		for _, level := range levels {
+			var sockaddr [sockaddrStorageLen]byte
+			size := uint32(len(sockaddr))
+
+			_, _, errno := unix.Syscall6(
+				unix.SYS_GETSOCKOPT,
+				fd,
+				uintptr(level),
+				uintptr(soOriginalDst),
+				uintptr(unsafe.Pointer(&sockaddr[0])),
+				uintptr(unsafe.Pointer(&size)),
+				0,
+			)
+			if errno != 0 {
+				lastErr = errno
+				continue
+			}
+
+			parsed, parseErr := FormatOriginalDestination(sockaddr[:size])
+			if parseErr != nil {
+				lastErr = parseErr
+				continue
+			}
+			destination = parsed
 			return
 		}
-		if size < 8 {
-			controlErr = fmt.Errorf("short sockaddr length %d", size)
-			return
-		}
 
-		// sin_family is a host-byte-order field (unlike sin_port and the
-		// address), so it must be read with the native endianness: reading it
-		// big-endian turns AF_INET (2) into 0x0200 = 512 on little-endian
-		// machines and rejects every redirected connection.
-		family := binary.NativeEndian.Uint16(sockaddr[0:2])
-		if family != unix.AF_INET {
-			controlErr = fmt.Errorf("unsupported address family %d", family)
-			return
+		controlErr = lastErr
+		if controlErr == nil {
+			controlErr = fmt.Errorf("no original destination available")
 		}
-
-		port := binary.BigEndian.Uint16(sockaddr[2:4])
-		ip := net.IPv4(sockaddr[4], sockaddr[5], sockaddr[6], sockaddr[7])
-		destination = net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
 	})
 	if err != nil {
 		return "", err
@@ -69,7 +76,7 @@ func GetOriginalDestination(conn *net.TCPConn) (string, error) {
 		return "", controlErr
 	}
 	if destination == "" {
-		return "", errors.New("empty original destination")
+		return "", fmt.Errorf("empty original destination")
 	}
 	return destination, nil
 }

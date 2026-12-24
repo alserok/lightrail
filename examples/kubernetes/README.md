@@ -11,9 +11,12 @@ behind the sidecar — see [agent/](agent/). The files below are the minimal
 
 ## How it works
 
-1. **Init container** (`lightrail-redirect`) installs iptables/nftables rules
-   in the pod's network namespace to redirect outbound egress to Lightrail's
-   listener port (`SO_ORIGINAL_DST`).
+1. **Init container** (`lightrail-redirect`) runs the same Lightrail image in
+   `--install-redirect` mode. It programs pure-Go nftables rules over netlink
+   in the pod's network namespace (IPv4 and IPv6) to redirect outbound TCP to
+   Lightrail's listener port (`SO_ORIGINAL_DST`) and reject non-DNS UDP so
+   QUIC/HTTP3 falls back to TCP. It needs root and `NET_ADMIN` only for this
+   one-shot step; no shell or `iptables` binary is required.
 2. **Lightrail sidecar** listens on port `15001`, matches redirected
    connections against configured rules, brokers secrets, validates bodies,
    and forwards upstream.
@@ -22,9 +25,10 @@ behind the sidecar — see [agent/](agent/). The files below are the minimal
 
 ## Prerequisites
 
-- Kubernetes v1.25+
-- The pod's service account needs `NET_ADMIN` capability (or the init
-  container runs as root) to install redirect rules.
+- Kubernetes v1.25+ on Linux nodes with nftables support.
+- The init container runs as root with `NET_ADMIN` to install redirect rules;
+  the Lightrail sidecar itself runs unprivileged (distroless nonroot, uid
+  `65532`).
 - For `k8s://` secret references, the Lightrail service account needs `get`
   permission on Secrets in the configured namespace.
 

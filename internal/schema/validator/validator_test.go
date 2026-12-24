@@ -8,6 +8,7 @@ import (
 
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/errors"
+	"github.com/alserok/lightrail/internal/utils/matchers"
 )
 
 func endpointRule(kind, value string) config.Rule {
@@ -264,8 +265,8 @@ func TestWildcardMatch(t *testing.T) {
 		{"exact.example.com", "other.example.com", false},
 	}
 	for _, tc := range tests {
-		if got := wildcardMatch(tc.pattern, tc.value); got != tc.want {
-			t.Errorf("wildcardMatch(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		if got := matchers.Wildcard(tc.pattern, tc.value); got != tc.want {
+			t.Errorf("Wildcard(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
 		}
 	}
 }

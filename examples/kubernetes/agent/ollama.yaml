@@ -11,14 +11,20 @@ data:
     #!/usr/bin/env python3
     """A deterministic stand-in for Ollama's /api/chat endpoint.
     
-    The demo agent speaks the same Ollama wire protocol and cannot tell the
-    difference: it POSTs /api/chat with its tool definitions and follows the
-    tool_calls it gets back. This mock replaces the real model, so the stack needs
+    The demo agents speak the same Ollama wire protocol and cannot tell the
+    difference: they POST /api/chat with their tool definitions and follow the
+    tool_calls they get back. This mock replaces the real model, so the stack needs
     no 2 GB model download and no CPU/GPU inference:
     
       * first chat turn: ask for the four demo tool calls
         (get_weather Tokyo, http_get example.com twice, http_get www.example.com)
       * once tool results are in the conversation: summarise them and stop
+    
+    Streaming requests (`"stream": true`, which is what LangChain/LangGraph's
+    ChatOllama sends) are answered as `application/x-ndjson` chunks exactly like
+    real Ollama: incremental token lines ending with a `"done": true` line. That
+    exercises Lightrail's streaming relay, while non-streaming requests keep the
+    single-JSON response used by the simple demo agent.
     
     The duplicate example.com fetch exercises the Redis response cache: the first
     response is stored by Lightrail for the rule's cache_ttl, the second is served
@@ -32,6 +38,7 @@ data:
     import html
     import json
     import re
+    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     
     PORT = 11434
@@ -45,19 +52,19 @@ data:
     ]
     
     
-    def chat_response(model, content="", tool_calls=None):
-        message = {"role": "assistant", "content": content}
-        if tool_calls:
-            message["tool_calls"] = tool_calls
-        return {
-            "model": model,
-            "created_at": datetime.datetime.now(datetime.timezone.utc)
+    def now():
+        return (
+            datetime.datetime.now(datetime.timezone.utc)
             .isoformat()
-            .replace("+00:00", "Z"),
-            "message": message,
-            "done": True,
-            "done_reason": "stop",
-        }
+            .replace("+00:00", "Z")
+        )
+    
+    
+    def chat_response(model, message, done=True, done_reason=None):
+        obj = {"model": model, "created_at": now(), "message": message, "done": done}
+        if done_reason is not None:
+            obj["done_reason"] = done_reason
+        return obj
     
     
     def title_of(page):
@@ -68,30 +75,57 @@ data:
         return first_line[:80] or "empty response"
     
     
+    def classify_tool_results(messages):
+        """Extract the demo tool results regardless of completion order.
+    
+        LangGraph's ToolNode can execute the scripted calls concurrently, so the
+        order of role=tool messages is not guaranteed. Classify by what each tool
+        returned instead of relying on message position.
+        """
+    
+        weather = None
+        pages = []
+        blocked = None
+        for m in messages:
+            if m.get("role") != "tool":
+                continue
+            content = str(m.get("content", ""))
+            name = str(m.get("name") or m.get("tool_name") or "")
+            if name == "get_weather" or "Tokyo:" in content:
+                weather = content.strip()
+            elif name == "http_get" and (
+                "request blocked" in content or "egress_denied" in content
+            ):
+                blocked = content.strip()
+            elif "request blocked" in content or "egress_denied" in content:
+                blocked = content.strip()
+            elif name == "http_get" or "Example Domain" in content:
+                pages.append(content)
+        return weather or "(weather unavailable)", pages, blocked or "(blocked call unavailable)"
+    
+    
     def final_answer(messages):
-        # The agent runs the mock's tool calls in order and appends each result as
-        # a role=tool message, so the last four results are exactly what we asked
-        # for on the first turn: weather, example.com (cache miss), example.com
-        # (cache hit), www.example.com (denied).
-        results = [m.get("content", "") for m in messages if m.get("role") == "tool"]
-        if len(results) < 4:
-            return "The tool results are incomplete."
-        weather, example_first, example_second, blocked = results[-4:]
-        if title_of(example_first) == title_of(example_second):
+        weather, pages, blocked = classify_tool_results(messages)
+        if len(pages) >= 2:
+            title = title_of(pages[0])
             example_line = (
-                f'http://example.com/ fetched twice, both "{title_of(example_first)}" '
+                f'http://example.com/ fetched twice, both "{title}" '
                 "(the repeat came from the Redis cache)"
             )
+        elif len(pages) == 1:
+            example_line = f'http://example.com/ is "{title_of(pages[0])}"'
         else:
-            example_line = "the two http://example.com/ fetches returned different content"
+            example_line = "http://example.com/ returned no result"
         return (
             f"Weather in Tokyo: {weather}. "
             f"{example_line}. "
-            f"http://www.example.com/ was blocked as reported: {blocked.strip()}"
+            f"http://www.example.com/ was blocked as reported: {blocked}"
         )
     
     
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+    
         def _reply(self, status, obj, content_type="application/json"):
             if isinstance(obj, bytes):
                 body = obj
@@ -104,9 +138,36 @@ data:
             if body:
                 self.wfile.write(body)
     
+        def _stream_ndjson(self, model, pieces, tool_calls=None):
+            """Write Ollama-style streaming NDJSON chunks and close the stream."""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+    
+            def write_chunk(message, done=False):
+                obj = chat_response(model, message, done=done, done_reason="stop" if done else None)
+                self.wfile.write((json.dumps(obj) + "\n").encode())
+                self.wfile.flush()
+    
+            if tool_calls is not None:
+                write_chunk({"role": "assistant", "content": "", "tool_calls": tool_calls})
+            else:
+                for idx, piece in enumerate(pieces):
+                    write_chunk({"role": "assistant", "content": piece})
+                    if idx + 1 < len(pieces):
+                        # Small pacing makes it obvious to humans that tokens
+                        # arrive incrementally while the stream is still open.
+                        time.sleep(0.08)
+            write_chunk({"role": "assistant", "content": ""}, done=True)
+    
         def do_GET(self):
             if self.path == "/api/tags":
                 self._reply(200, {"models": [{"name": MOCK_MODEL}]})
+                return
+            if self.path == "/api/version":
+                self._reply(200, {"version": "0.0.0-lightrail-mock"})
                 return
             if self.path == "/":
                 self._reply(200, b"Ollama is running (lightrail mock)", "text/plain")
@@ -126,10 +187,46 @@ data:
     
             model = request.get("model", MOCK_MODEL)
             messages = request.get("messages", [])
-            if any(m.get("role") == "tool" for m in messages):
+            stream = bool(request.get("stream", True))
+            has_tool_results = any(m.get("role") == "tool" for m in messages)
+            wants_tools = bool(request.get("tools"))
+    
+            # A plain chat (no tools offered, no tool results yet): used by the
+            # LangChain demo to time NDJSON token streaming through Lightrail.
+            if not has_tool_results and not wants_tools:
+                greeting = (
+                    "Hello from the mock Ollama server. "
+                    "This answer is streamed as newline-delimited JSON."
+                )
+                if stream:
+                    print("ollama-mock: greeting (streaming NDJSON)", flush=True)
+                    self._stream_ndjson(model, [greeting[i : i + 24] for i in range(0, len(greeting), 24)])
+                else:
+                    print("ollama-mock: greeting", flush=True)
+                    self._reply(200, chat_response(model, {"role": "assistant", "content": greeting}))
+                return
+    
+            if stream:
+                if has_tool_results:
+                    answer = final_answer(messages)
+                    print(f"ollama-mock: final answer (streaming): {answer}", flush=True)
+                    self._stream_ndjson(model, [answer[i : i + 24] for i in range(0, len(answer), 24)])
+                else:
+                    print(
+                        "ollama-mock: tool-call turn (streaming; get_weather, "
+                        "http_get example.com x2, http_get www.example.com)",
+                        flush=True,
+                    )
+                    self._stream_ndjson(model, [], tool_calls=TOOL_CALLS)
+                return
+    
+            if has_tool_results:
                 answer = final_answer(messages)
                 print(f"ollama-mock: final answer: {answer}", flush=True)
-                self._reply(200, chat_response(model, content=answer))
+                self._reply(
+                    200,
+                    chat_response(model, {"role": "assistant", "content": answer}),
+                )
                 return
     
             print(
@@ -137,7 +234,13 @@ data:
                 "http_get www.example.com)",
                 flush=True,
             )
-            self._reply(200, chat_response(model, tool_calls=TOOL_CALLS))
+            self._reply(
+                200,
+                chat_response(
+                    model,
+                    {"role": "assistant", "content": "", "tool_calls": TOOL_CALLS},
+                ),
+            )
     
         def log_message(self, fmt, *args):
             print("ollama-mock: " + fmt % args, flush=True)

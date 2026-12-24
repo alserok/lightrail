@@ -3,22 +3,19 @@ package interceptor
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	e "errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"strings"
-	"sync"
 	"time"
-
-	"crypto/tls"
 
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/config"
-	"github.com/alserok/lightrail/internal/errors"
+	"github.com/alserok/lightrail/internal/interceptor/handlers"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/http"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/raw"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/tls"
 	"github.com/alserok/lightrail/internal/interceptor/protocols"
 	"github.com/alserok/lightrail/internal/interceptor/remote"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
@@ -28,23 +25,39 @@ import (
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/providers/tracing/otel"
 	"github.com/alserok/lightrail/internal/schema/validator"
-	"github.com/alserok/lightrail/internal/utils/readers"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
 	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
 	peekTimeout = 10 * time.Second
-	readBufSize = 64 * 1024
 )
 
 // TODO:
 // 1. support databases, queues, grpc etc.
-// 2. kv aware routing?
 
 // Interceptor accepts redirected egress connections.
 type Interceptor interface {
 	Run(ctx context.Context) error
+}
+
+// Per-protocol handler shapes needed by the interceptor to attach optional
+// collaborators (secret resolver, metrics) after construction.
+type httpProtocolHandler interface {
+	handlers.Handler
+	SetSecretResolver(*secretproviders.Resolver)
+	SetMetrics(*metricsotel.Recorder)
+}
+
+type tlsProtocolHandler interface {
+	handlers.Handler
+	SetSecretResolver(*secretproviders.Resolver)
+	SetMetrics(*metricsotel.Recorder)
+}
+
+type rawProtocolHandler interface {
+	handlers.Handler
+	SetMetrics(*metricsotel.Recorder)
 }
 
 // NewInterceptor builds an interceptor and compiles the configured rules.
@@ -54,16 +67,8 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 		return nil, fmt.Errorf("build validator: %w", err)
 	}
 
-	maxConns := max(1, cfg.Throughput.MaxConcurrentConnections)
-
-	i := &interceptor{
-		l:                        logger.UnwrapContext(ctx),
-		port:                     cfg.Port,
-		maxConcurrentConnections: maxConns,
-		connectionPool:           workerpool.New(ctx, maxConns),
-		handlerPool:              workerpool.New(ctx, maxConns*2),
-		validator:                v,
-	}
+	maskers := make(map[int]*masking.RuleMasker)
+	mitmTerminators := make(map[int]*interceptortls.MITMTerminator)
 
 	for idx, rule := range cfg.Rules {
 		traffic := rule.Rule
@@ -74,7 +79,7 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 				return nil, fmt.Errorf("rules[%d].mitm: %w", idx, err)
 			}
 
-			i.mitmTerminators.Store(idx, terminator)
+			mitmTerminators[idx] = terminator
 		}
 
 		if traffic != nil && len(traffic.Masking) > 0 {
@@ -83,7 +88,7 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 				return nil, fmt.Errorf("rules[%d].masking: %w", idx, err)
 			}
 
-			i.maskers.Store(idx, ruleMasker)
+			maskers[idx] = ruleMasker
 		}
 	}
 
@@ -91,7 +96,21 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 	if err != nil {
 		return nil, fmt.Errorf("cache: %w", err)
 	}
-	i.cacheStore = cacheStore
+
+	maxConns := max(1, cfg.Throughput.MaxConcurrentConnections)
+	relayPool := workerpool.New(ctx, maxConns*2)
+
+	i := &interceptor{
+		l:                        logger.UnwrapContext(ctx),
+		port:                     cfg.Port,
+		maxConcurrentConnections: maxConns,
+		connectionPool:           workerpool.New(ctx, maxConns),
+		cacheStore:               cacheStore,
+	}
+
+	i.tlsHandler = tls.NewHandler(v, maskers, mitmTerminators, cacheStore, relayPool)
+	i.httpHandler = http.NewHandler(v, maskers, cacheStore)
+	i.rawHandler = raw.NewHandler(v, maskers, relayPool)
 
 	return i, nil
 }
@@ -104,27 +123,16 @@ type interceptor struct {
 
 	// connectionPool bounds how many connections are handled at once.
 	connectionPool workerpool.Pool
-	// handlerPool runs the two copy directions of a proxied connection.
-	handlerPool workerpool.Pool
 
-	validator      validator.Validator
-	secretResolver *secretproviders.Resolver
-
-	// mitmTerminators maps a rule index to its TLS MITM terminator, when the
-	// rule configures mitm_hosts with a CA certificate/key. The table is
-	// populated at construction and read concurrently while matching.
-	mitmTerminators sync.Map // int -> *interceptortls.MITMTerminator
-
-	// maskers maps a rule index to its compiled masking rules, when the rule
-	// configures masking. Masking runs on requests before secret injection and
-	// on responses before they are cached and written to the client. The table
-	// is populated at construction and read concurrently while matching.
-	maskers sync.Map // int -> *masking.RuleMasker
-
-	// cacheStore holds upstream responses for rules that configure cache_ttl.
-	// It is shared by every rule; the configured backend decides whether the
-	// data is process-local, on disk, or shared across instances.
+	// cacheStore is shared by the HTTP and TLS handlers for rules that
+	// configure cache_ttl and is closed once when the interceptor closes.
 	cacheStore *cache.Store
+
+	tlsHandler  tlsProtocolHandler
+	httpHandler httpProtocolHandler
+	rawHandler  rawProtocolHandler
+
+	secretResolver *secretproviders.Resolver
 
 	// metrics records what the data path did through OpenTelemetry. It is nil
 	// when monitoring is disabled; every method on it is nil-safe, so call
@@ -134,37 +142,32 @@ type interceptor struct {
 
 // SetMetrics attaches an OpenTelemetry recorder. Passing nil disables recording.
 func (i *interceptor) SetMetrics(m *metricsotel.Recorder) {
+	if i == nil {
+		return
+	}
 	i.metrics = m
+	i.tlsHandler.SetMetrics(m)
+	i.httpHandler.SetMetrics(m)
+	i.rawHandler.SetMetrics(m)
 }
 
-// Close releases the resources held by the interceptor, currently the cache
-// backend. It is safe to call more than once.
+// SetSecretResolver attaches the configured secret resolver.
+func (i *interceptor) SetSecretResolver(resolver *secretproviders.Resolver) {
+	if i == nil {
+		return
+	}
+	i.secretResolver = resolver
+	i.tlsHandler.SetSecretResolver(resolver)
+	i.httpHandler.SetSecretResolver(resolver)
+}
+
+// Close releases the resources held by the interceptor, currently the shared
+// cache backend. It is safe to call more than once.
 func (i *interceptor) Close() error {
 	if i == nil {
 		return nil
 	}
-
 	return i.cacheStore.Close()
-}
-
-// maskerFor returns the compiled masker for a matched rule, or nil when the
-// rule configures no masking.
-func (i *interceptor) maskerFor(match *validator.SelectedRule) *masking.RuleMasker {
-	if i == nil || match == nil {
-		return nil
-	}
-
-	masker, ok := i.maskers.Load(match.Index)
-	if !ok {
-		return nil
-	}
-
-	return masker.(*masking.RuleMasker)
-}
-
-// SetSecretResolver attaches the configured secret resolver to the interceptor.
-func (i *interceptor) SetSecretResolver(resolver *secretproviders.Resolver) {
-	i.secretResolver = resolver
 }
 
 // Run accepts connections until ctx is cancelled.
@@ -247,7 +250,7 @@ func (i *interceptor) handleConnection(
 		return fmt.Errorf("set peek deadline: %w", err)
 	}
 
-	reader := bufio.NewReaderSize(client, readBufSize)
+	reader := bufio.NewReaderSize(client, common.ReadBufSize)
 
 	// The peek deadline must not constrain the rest
 	// of the connection lifetime.
@@ -260,577 +263,14 @@ func (i *interceptor) handleConnection(
 		return fmt.Errorf("detect protocol: %w", err)
 	}
 
+	i.metrics.ProtocolDetected(protocol.String())
+
 	switch *protocol {
 	case protocols.TLS:
-		i.metrics.ProtocolDetected("tls")
-		return i.handleTLS(ctx, client, reader, destination, prefix)
-
+		return i.tlsHandler.Handle(ctx, client, reader, destination, prefix)
 	case protocols.HTTP:
-		i.metrics.ProtocolDetected("http")
-		return i.handleHTTP(
-			ctx, client, reader, destination,
-		)
-
+		return i.httpHandler.Handle(ctx, client, reader, destination)
 	default:
-		i.metrics.ProtocolDetected("raw")
-		return i.handleRaw(
-			ctx, client, reader, destination,
-		)
+		return i.rawHandler.Handle(ctx, client, reader, destination)
 	}
-}
-
-func (i *interceptor) handleTLS(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string, prefix []byte) error {
-	host, port := remote.SplitDestination(destination)
-
-	if sni, ok := interceptortls.ParseClientHelloSNI(prefix); ok {
-		host = sni
-	}
-
-	match, err := i.validator.Match(ctx, validator.Request{
-		Host: host,
-		Port: port,
-		TLS:  true,
-	})
-	if err != nil {
-		timer := metricsotel.NewRequestObserver(i.metrics, host, "")
-		timer.Fail(err)
-		timer.Done()
-		return err
-	}
-
-	// If this host is configured for TLS MITM, terminate TLS, inspect the
-	// HTTP request, apply secrets/schema validation, and re-encrypt upstream.
-	// The MITM path owns its request observer; nothing is recorded here so
-	// the connection is not counted as a passthrough.
-	if len(match.Traffic.MITMHosts) > 0 && i.isMITMHost(match, host) {
-		return i.handleTLSTMITM(ctx, client, reader, destination, match, prefix)
-	}
-
-	timer := metricsotel.NewRequestObserver(i.metrics, host, "")
-	defer timer.Done()
-
-	if match.HasSchema {
-		timer.Fail(errors.ErrTLSNotIntercepted)
-		return fmt.Errorf("%w for host %q", errors.ErrTLSNotIntercepted, host)
-	}
-	if i.secretResolver != nil && i.secretResolver.HasBindingsForHost(host) {
-		timer.Fail(errors.ErrUnsupportedProtocol)
-		return fmt.Errorf("TLS secret injection is unsupported without TLS interception for host %q", host)
-	}
-	if i.maskerFor(match) != nil {
-		timer.Fail(errors.ErrTLSNotMasked)
-		return fmt.Errorf("%w for host %q", errors.ErrTLSNotMasked, host)
-	}
-
-	if err = i.passthrough(ctx, client, reader, destination, match.Traffic.UpstreamTimeout.Std()); err != nil {
-		timer.Fail(err)
-		return err
-	}
-
-	timer.Succeed(metricsotel.ResultPassthrough)
-
-	return nil
-}
-
-// isMITMHost reports whether host matches any entry in the matched rule's
-// mitm_hosts list (exact or wildcard match).
-func (i *interceptor) isMITMHost(match *validator.SelectedRule, host string) bool {
-	for _, pattern := range match.Traffic.MITMHosts {
-		pattern = strings.TrimSpace(pattern)
-		if pattern == "" {
-			continue
-		}
-		if strings.EqualFold(pattern, host) {
-			return true
-		}
-		if strings.Contains(pattern, "*") && wildcardMatch(pattern, host) {
-			return true
-		}
-	}
-	return false
-}
-
-func (i *interceptor) handleRaw(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string) error {
-	host, port := remote.SplitDestination(destination)
-
-	timer := metricsotel.NewRequestObserver(i.metrics, host, "")
-	defer timer.Done()
-
-	match, err := i.validator.Match(ctx, validator.Request{Host: host, Port: port})
-	if err != nil {
-		timer.Fail(err)
-		return err
-	}
-
-	if match.HasSchema {
-		timer.Fail(errors.ErrUnsupportedProtocol)
-		return fmt.Errorf("%w for host %q: egress is not HTTP", errors.ErrUnsupportedProtocol, host)
-	}
-
-	if i.maskerFor(match) != nil {
-		timer.Fail(errors.ErrMaskingUnsupportedProtocol)
-		return fmt.Errorf("%w for host %q: egress is not HTTP", errors.ErrMaskingUnsupportedProtocol, host)
-	}
-
-	if err = i.passthrough(ctx, client, reader, destination, match.Traffic.UpstreamTimeout.Std()); err != nil {
-		timer.Fail(err)
-		return err
-	}
-
-	timer.Succeed(metricsotel.ResultPassthrough)
-
-	return nil
-}
-
-func (i *interceptor) handleHTTP(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string) error {
-	req, err := http.ReadRequest(reader)
-	if err != nil {
-		timer := metricsotel.NewRequestObserver(i.metrics, "", "")
-		timer.Fail(errors.ErrMalformedRequest)
-		timer.Done()
-		writeJSONError(client, http.StatusBadRequest, "invalid_request", "malformed HTTP request")
-		return fmt.Errorf("read HTTP request: %w", err)
-	}
-	defer req.Body.Close()
-
-	// Matching is on the HTTP Host header, falling back to the redirect
-	// destination when the request carries none.
-	host, port := remote.SplitDestination(req.Host)
-	if host == "" {
-		host, port = remote.SplitDestination(destination)
-	} else if port == "" {
-		_, port = remote.SplitDestination(destination)
-	}
-
-	match, err := i.validator.Match(ctx, validator.Request{Host: host, Port: port})
-	if err != nil {
-		// Exactly one observer per request: this one covers requests rejected
-		// before forwarding; forwardHTTP owns the observer otherwise.
-		timer := metricsotel.NewRequestObserver(i.metrics, host, req.Method)
-		timer.Fail(err)
-		timer.Done()
-		writeJSONError(client, http.StatusForbidden, "egress_denied", "egress is not allowed for this endpoint")
-		return err
-	}
-
-	return i.forwardHTTP(ctx, client, req, host, destination, match, false)
-}
-
-// handleTLSTMITM terminates TLS for a host configured in mitm_hosts, inspects
-// the HTTP request, applies secret injection and schema validation, then
-// re-encrypts and forwards to the upstream.
-func (i *interceptor) handleTLSTMITM(
-	ctx context.Context,
-	client net.Conn,
-	reader *bufio.Reader,
-	destination string,
-	match *validator.SelectedRule,
-	prefix []byte,
-) error {
-	host, _ := remote.SplitDestination(destination)
-
-	terminator, ok := i.mitmTerminators.Load(match.Index)
-	if !ok {
-		return fmt.Errorf("no MITM terminator configured for rule %d", match.Index)
-	}
-
-	cert, err := terminator.(*interceptortls.MITMTerminator).GetCertificate(host)
-	if err != nil {
-		return fmt.Errorf("generate MITM certificate for %q: %w", host, err)
-	}
-
-	// The ClientHello was already peeked by bufio. Prepend those bytes so the
-	// TLS handshake can consume them from the underlying connection.
-	tlsConn := tls.Server(interceptortls.NewPeekedConn(client, prefix), &tls.Config{
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return cert, nil
-		},
-	})
-	if err = tlsConn.HandshakeContext(ctx); err != nil {
-		return fmt.Errorf("TLS handshake: %w", err)
-	}
-	defer tlsConn.Close()
-
-	tlsReader := bufio.NewReaderSize(tlsConn, readBufSize)
-	req, err := http.ReadRequest(tlsReader)
-	if err != nil {
-		timer := metricsotel.NewRequestObserver(i.metrics, host, "")
-		timer.Fail(errors.ErrMalformedRequest)
-		timer.Done()
-		writeJSONError(tlsConn, http.StatusBadRequest, "invalid_request", "malformed HTTP request")
-		return fmt.Errorf("read HTTP request over TLS: %w", err)
-	}
-	defer req.Body.Close()
-
-	mitmHost, _ := remote.SplitDestination(req.Host)
-	if mitmHost == "" {
-		mitmHost = host
-	}
-
-	// forwardHTTP owns the request observer for inspected requests.
-	return i.forwardHTTP(ctx, tlsConn, req, mitmHost, destination, match, true)
-}
-
-// forwardHTTP applies secret injection, schema validation, and upstream
-// forwarding for an already-parsed HTTP request. tlsUpstream indicates whether
-// the upstream connection should use TLS (true for MITM-intercepted HTTPS).
-func (i *interceptor) forwardHTTP(
-	ctx context.Context,
-	client net.Conn,
-	req *http.Request,
-	host string,
-	destination string,
-	match *validator.SelectedRule,
-	tlsUpstream bool,
-) error {
-	timer := metricsotel.NewRequestObserver(i.metrics, host, req.Method)
-	defer timer.Done()
-
-	traffic := match.Traffic
-
-	maxBody := traffic.MaxRequestBytes
-	if maxBody <= 0 {
-		maxBody = 1 << 20
-	}
-	if req.ContentLength > maxBody {
-		timer.Fail(errors.ErrBodyTooLarge)
-		writeJSONError(client, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds max_request_bytes")
-		return e.New("request body exceeds max_request_bytes")
-	}
-
-	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue") {
-		if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
-			return fmt.Errorf("write 100-continue: %w", err)
-		}
-	}
-
-	body, err := readers.ReadLimited(req.Body, maxBody)
-	if err != nil {
-		if e.Is(err, errors.ErrBodyTooLarge) {
-			timer.Fail(errors.ErrBodyTooLarge)
-			writeJSONError(client, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds max_request_bytes")
-		} else {
-			timer.Fail(errors.ErrRequestBodyUnreadable)
-			writeJSONError(client, http.StatusBadRequest, "invalid_request", "failed to read request body")
-		}
-		return err
-	}
-
-	// Request masking runs before secret injection so brokered secrets are
-	// never masked, and before schema validation so the upstream sees the
-	// masked shape the schema describes.
-	if masker := i.maskerFor(match); masker.HasRequestMasking() {
-		encoding := strings.TrimSpace(req.Header.Get("Content-Encoding"))
-		if masker.HasRequestBodyMasking() && encoding != "" && !strings.EqualFold(encoding, "identity") {
-			timer.Fail(errors.ErrMaskingFailed)
-			writeJSONError(client, http.StatusBadRequest, "invalid_request", "cannot mask a compressed request body")
-			return fmt.Errorf("request masking does not support Content-Encoding %q", encoding)
-		}
-		body, err = masker.MaskRequest(req.Header, req.URL, body)
-		if err != nil {
-			if e.Is(err, errors.ErrInvalidJSON) {
-				timer.Fail(err)
-				writeJSONError(client, http.StatusBadRequest, "invalid_request", "request body is not valid JSON for json_paths masking")
-			} else {
-				timer.Fail(errors.ErrMaskingFailed)
-				writeJSONError(client, http.StatusBadRequest, "invalid_request", "failed to mask request")
-			}
-			return err
-		}
-	}
-
-	if i.secretResolver != nil {
-		headers := make(map[string][]string, len(req.Header))
-		for key, values := range req.Header {
-			headers[key] = append([]string(nil), values...)
-		}
-
-		headers, body, err = i.secretResolver.Inject(ctx, host, req.URL, headers, body)
-		if err != nil {
-			timer.Fail(err)
-			writeJSONError(client, http.StatusBadGateway, "secret_resolution_failed", "failed to prepare outbound request credentials")
-			return fmt.Errorf("resolve outbound request secrets: %w", err)
-		}
-
-		req.Header = make(http.Header, len(headers))
-		for key, values := range headers {
-			req.Header[key] = values
-		}
-	}
-
-	if match.HasSchema {
-		err = i.validator.Validate(ctx, match, validator.Request{Host: host, Port: "", Body: body})
-		if err != nil {
-			timer.Fail(err)
-			i.l.Warn("schema validation failed", "host", host, "rule", match.Index, "error", err)
-			writeJSONError(client, http.StatusForbidden, "schema_validation_failed", "request body does not match the endpoint schema")
-			return err
-		}
-	}
-
-	i.metrics.ObserveRequestBody(host, len(body))
-
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = int64(len(body))
-	req.TransferEncoding = nil
-	req.Header.Del("Transfer-Encoding")
-	req.Header.Del("Expect")
-	req.RequestURI = ""
-	req.Close = true
-	req.Header.Set("Connection", "close")
-
-	// Check response cache before dialing upstream.
-	cacheTTL := traffic.CacheTTL.Std()
-
-	var cacheKey string
-	if cacheTTL > 0 && cache.CacheableMethod(req.Method) {
-		cacheKey = cache.Key(req.Method, host, req.URL.Path, req.URL.RawQuery, body)
-
-		entry, cacheErr := i.cacheStore.Get(ctx, cacheKey)
-
-		switch {
-		case cacheErr == nil:
-			i.metrics.CacheLookup(host, metricsotel.CacheHit)
-			cachedResp := entry.ToHTTP(req)
-			cachedResp.Header.Del("Transfer-Encoding")
-			cachedResp.Header.Del("Content-Length")
-			cachedResp.ContentLength = int64(len(entry.Body))
-			cachedResp.Close = true
-			if err = cachedResp.Write(client); err != nil {
-				timer.Fail(err)
-				return fmt.Errorf("write cached response: %w", err)
-			}
-			i.metrics.ObserveResponseBody(host, len(entry.Body))
-			i.metrics.UpstreamResponse(host, entry.StatusCode)
-			timer.Succeed(metricsotel.ResultCached)
-			return nil
-		case e.Is(cacheErr, errors.ErrNotFound):
-			// Cache miss: fall through to the upstream.
-			i.metrics.CacheLookup(host, metricsotel.CacheMiss)
-		default:
-			// Fail open: rules, masking, and schema validation still run.
-			i.metrics.CacheLookup(host, metricsotel.CacheError)
-			i.l.Warn("response cache read failed, treating as miss", "host", host, "error", cacheErr)
-		}
-	}
-
-	timeout := traffic.UpstreamTimeout.Std()
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var upstream net.Conn
-	if tlsUpstream {
-		rawConn, dialErr := (&net.Dialer{}).DialContext(dialCtx, "tcp", destination)
-		if dialErr != nil {
-			timer.Fail(dialErr)
-			writeJSONError(client, http.StatusBadGateway, "upstream_unreachable", "failed to connect to upstream")
-			return fmt.Errorf("dial upstream %s: %w", destination, dialErr)
-		}
-		upstream = tls.Client(rawConn, &tls.Config{InsecureSkipVerify: true})
-	} else {
-		var dialErr error
-		upstream, dialErr = (&net.Dialer{}).DialContext(dialCtx, "tcp", destination)
-		if dialErr != nil {
-			timer.Fail(dialErr)
-			writeJSONError(client, http.StatusBadGateway, "upstream_unreachable", "failed to connect to upstream")
-			return fmt.Errorf("dial upstream %s: %w", destination, dialErr)
-		}
-	}
-	defer upstream.Close()
-
-	if err = req.Write(upstream); err != nil {
-		timer.Fail(err)
-		writeJSONError(client, http.StatusBadGateway, "upstream_write_failed", "failed to send request upstream")
-		return fmt.Errorf("write upstream request: %w", err)
-	}
-
-	if err = client.SetDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("clear client deadline: %w", err)
-	}
-
-	resp, err := http.ReadResponse(bufio.NewReaderSize(upstream, readBufSize), req)
-	if err != nil {
-		timer.Fail(err)
-		writeJSONError(client, http.StatusBadGateway, "upstream_response_failed", "failed to read upstream response")
-		return fmt.Errorf("read upstream response: %w", err)
-	}
-	defer resp.Body.Close()
-
-	i.metrics.UpstreamResponse(host, resp.StatusCode)
-
-	maxResp := traffic.MaxResponseBytes
-	if maxResp <= 0 {
-		maxResp = 8 << 20
-	}
-
-	respBody, err := readers.ReadLimited(resp.Body, maxResp)
-	if err != nil {
-		timer.Fail(err)
-		if e.Is(err, errors.ErrBodyTooLarge) {
-			writeJSONError(client, http.StatusBadGateway, "upstream", "response body exceeds max_response_bytes")
-		} else {
-			writeJSONError(client, http.StatusBadGateway, "upstream_response_failed", "failed to read upstream response")
-		}
-		return err
-	}
-
-	// Response masking runs before the cache store so cached entries are
-	// already masked, and before the response is written to the client.
-	if masker := i.maskerFor(match); masker.HasResponseMasking() {
-		masked, maskErr := masking.MaskUpstreamResponse(masker, resp, respBody, maxResp)
-		if maskErr != nil {
-			timer.Fail(maskErr)
-			if e.Is(maskErr, errors.ErrBodyTooLarge) {
-				writeJSONError(client, http.StatusBadGateway, "upstream", "response body exceeds max_response_bytes")
-			} else {
-				writeJSONError(client, http.StatusBadGateway, "upstream", "response could not be masked")
-			}
-			return maskErr
-		}
-		respBody = masked
-	}
-
-	resp.Body = io.NopCloser(bytes.NewReader(respBody))
-	resp.ContentLength = int64(len(respBody))
-	resp.Header.Del("Transfer-Encoding")
-	resp.Header.Del("Content-Length")
-	resp.Close = true
-
-	// Store successful response in cache if caching is enabled for this rule.
-	// A store failure is logged and dropped: the response is already on its
-	// way to the client, so failing the request would buy nothing.
-	if cacheKey != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		entry := cache.Entry{
-			StatusCode: resp.StatusCode,
-			Header:     resp.Header.Clone(),
-			Body:       append([]byte(nil), respBody...),
-		}
-		if err = i.cacheStore.Set(ctx, cacheKey, entry, cacheTTL); err != nil {
-			i.l.Warn("response cache write failed", "host", host, "error", err)
-		}
-	}
-
-	if err = resp.Write(client); err != nil {
-		timer.Fail(err)
-		return fmt.Errorf("write client response: %w", err)
-	}
-
-	i.metrics.ObserveResponseBody(host, len(respBody))
-
-	timer.Succeed(metricsotel.ResultAllowed)
-
-	return nil
-}
-
-func (i *interceptor) passthrough(
-	ctx context.Context,
-	client net.Conn,
-	reader *bufio.Reader,
-	destination string,
-	timeout time.Duration,
-) error {
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	upstream, err := (&net.Dialer{}).DialContext(
-		dialCtx,
-		"tcp",
-		destination,
-	)
-	if err != nil {
-		return fmt.Errorf(
-			"dial upstream %s: %w",
-			destination,
-			err,
-		)
-	}
-	defer upstream.Close()
-
-	if err = client.SetDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("clear client deadline: %w", err)
-	}
-
-	if err = i.relay(ctx, client, upstream, reader); err != nil {
-		return fmt.Errorf("relay %s: %w", destination, err)
-	}
-
-	return nil
-}
-
-// relay copies both directions concurrently on handlerPool workers and waits
-// for both to finish. handlerPool is sized at two workers per connection slot,
-// so both directions of every admitted connection can always run.
-func (i *interceptor) relay(
-	ctx context.Context,
-	client net.Conn,
-	upstream net.Conn,
-	reader io.Reader,
-) error {
-	results := make(chan error, 2)
-
-	copyDirection := func(dst net.Conn, src io.Reader) {
-		_, err := io.Copy(dst, src)
-
-		if tcp, ok := dst.(*net.TCPConn); ok {
-			if closeErr := tcp.CloseWrite(); err == nil {
-				// CloseWrite is best-effort here.
-				_ = closeErr
-			}
-		}
-
-		results <- err
-	}
-
-	directions := []struct {
-		dst net.Conn
-		src io.Reader
-	}{
-		{upstream, reader}, // client -> upstream
-		{client, upstream}, // upstream -> client
-	}
-
-	for _, dir := range directions {
-		err := i.handlerPool.Add(ctx, func() error {
-			copyDirection(dir.dst, dir.src)
-			return nil
-		})
-		if err != nil {
-			// The task never ran; report it as a finished direction so the
-			// wait loop below still observes two results.
-			select {
-			case results <- err:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-	}
-
-	completed := 0
-
-	for completed < 2 {
-		select {
-		case <-ctx.Done():
-			_ = client.Close()
-			_ = upstream.Close()
-			return ctx.Err()
-
-		case err := <-results:
-			if err != nil {
-				_ = client.Close()
-				_ = upstream.Close()
-				return fmt.Errorf("copy connection data: %w", err)
-			}
-
-			completed++
-		}
-	}
-
-	return nil
 }

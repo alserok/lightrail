@@ -14,6 +14,17 @@ const (
 
 type Protocol uint
 
+func (p Protocol) String() string {
+	switch p {
+	case TLS:
+		return "tls"
+	case HTTP:
+		return "http"
+	default:
+		return "raw"
+	}
+}
+
 const (
 	TLS Protocol = iota
 	HTTP

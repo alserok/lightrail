@@ -3,8 +3,6 @@ package interceptor
 import (
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 
 	"github.com/alserok/lightrail/internal/cache"
@@ -13,43 +11,6 @@ import (
 	"github.com/alserok/lightrail/internal/cache/rocks"
 	"github.com/alserok/lightrail/internal/config"
 )
-
-func writeJSONError(w io.Writer, status int, code, message string) {
-	body := fmt.Sprintf("{\"error\":{\"code\":%q,\"message\":%q}}\n", code, message)
-	_, _ = fmt.Fprintf(
-		w,
-		"HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-		status, http.StatusText(status), len(body), body,
-	)
-}
-
-// wildcardMatch matches a host against a pattern that may contain '*'.
-// '*' spans any sequence of characters, including dots. Matching is
-// case-insensitive.
-func wildcardMatch(pattern, host string) bool {
-	pattern = strings.ToLower(pattern)
-	host = strings.ToLower(host)
-
-	if !strings.Contains(pattern, "*") {
-		return pattern == host
-	}
-
-	parts := strings.Split(pattern, "*")
-	if !strings.HasPrefix(host, parts[0]) {
-		return false
-	}
-	host = host[len(parts[0]):]
-
-	for _, part := range parts[1 : len(parts)-1] {
-		index := strings.Index(host, part)
-		if index < 0 {
-			return false
-		}
-		host = host[index+len(part):]
-	}
-
-	return strings.HasSuffix(host, parts[len(parts)-1])
-}
 
 // newCacheStore builds the configured response cache backend. Construction
 // fails on misconfiguration (unknown backend, missing settings, unusable
@@ -65,10 +26,12 @@ func newCacheStore(cfg config.CacheConfig) (*cache.Store, error) {
 		if cfg.Redis == nil {
 			return nil, errors.New("cache.redis is required when cache.backend is redis")
 		}
+
 		backend, err := redis.New(*cfg.Redis)
 		if err != nil {
 			return nil, err
 		}
+
 		return cache.NewStore(backend), nil
 
 	// "rocks" is the accepted alias for the Pebble backend, mirroring the
@@ -77,10 +40,12 @@ func newCacheStore(cfg config.CacheConfig) (*cache.Store, error) {
 		if cfg.Pebble == nil {
 			return nil, errors.New("cache.pebble is required when cache.backend is pebble")
 		}
+
 		backend, err := rocks.New(*cfg.Pebble)
 		if err != nil {
 			return nil, err
 		}
+
 		return cache.NewStore(backend), nil
 
 	default:

@@ -400,26 +400,21 @@ spec:
             - sh
             - -c
             - until curl -sf http://mcp:3000/ >/dev/null; do echo "waiting for mcp"; sleep 3; done
+        # Installs the transparent redirect rules in the pod's shared network
+        # namespace. Uses the same Lightrail image in --install-redirect mode
+        # (nftables over netlink: no shell, no iptables package); root only
+        # for this one-shot step, the sidecar itself stays nonroot.
         - name: redirect
-          image: alpine:3.20
+          image: ghcr.io/alserok/lightrail:latest   # pin to a release tag in production
+          args: ["--install-redirect", "--config", "/etc/lightrail/config.yaml"]
           securityContext:
             capabilities:
               add: ["NET_ADMIN"]
             runAsUser: 0
-          command:
-            - sh
-            - -c
-            - |
-              apk add --no-cache iptables
-              # Lightrail runs as the distroless nonroot user (65532). Its own
-              # upstream dials must bypass the redirect or they loop back into
-              # the sidecar forever. The agent runs as a different uid.
-              iptables -t nat -A OUTPUT -m owner --uid-owner 65532 -j RETURN
-              iptables -t nat -A OUTPUT -o lo -j RETURN
-              iptables -t nat -A OUTPUT -p tcp --dport 53 -j RETURN
-              # Everything else the agent sends counts as egress: capture it.
-              iptables -t nat -A OUTPUT -p tcp -j REDIRECT --to-ports 15001
-              echo "lightrail redirect rules installed"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/lightrail
+              readOnly: true
       containers:
         - name: lightrail
           image: ghcr.io/alserok/lightrail:latest   # pin to a release tag in production

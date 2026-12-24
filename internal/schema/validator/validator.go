@@ -13,6 +13,7 @@ import (
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/errors"
 	"github.com/alserok/lightrail/internal/schema"
+	"github.com/alserok/lightrail/internal/utils/matchers"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -217,7 +218,7 @@ func (m matcher) matches(req Request) bool {
 				return true
 			}
 		case endpointWildcard:
-			if wildcardMatch(m.value, candidate) {
+			if matchers.Wildcard(m.value, candidate) {
 				return true
 			}
 		case endpointRegexp:
@@ -247,31 +248,4 @@ func normalizeRequest(req Request) (host, authority string) {
 		authority = net.JoinHostPort(host, port)
 	}
 	return host, authority
-}
-
-// wildcardMatch matches only '*' as a wildcard, case-insensitively. '*' spans
-// any sequence, including dots.
-func wildcardMatch(pattern, value string) bool {
-	pattern = strings.ToLower(pattern)
-	value = strings.ToLower(value)
-
-	if !strings.Contains(pattern, "*") {
-		return pattern == value
-	}
-
-	parts := strings.Split(pattern, "*")
-	if !strings.HasPrefix(value, parts[0]) {
-		return false
-	}
-	value = value[len(parts[0]):]
-
-	for _, part := range parts[1 : len(parts)-1] {
-		index := strings.Index(value, part)
-		if index < 0 {
-			return false
-		}
-		value = value[index+len(part):]
-	}
-
-	return strings.HasSuffix(value, parts[len(parts)-1])
 }

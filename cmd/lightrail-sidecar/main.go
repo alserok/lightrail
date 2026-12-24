@@ -9,6 +9,7 @@ import (
 	"github.com/alserok/lightrail/internal/app"
 	"github.com/alserok/lightrail/internal/config"
 	fileprovider "github.com/alserok/lightrail/internal/providers/secrets/file"
+	"github.com/alserok/lightrail/internal/redirect"
 	"github.com/alserok/lightrail/internal/utils/readers"
 	"github.com/alserok/lightrail/internal/version"
 )
@@ -18,11 +19,13 @@ import (
 // second tool is needed:
 //
 //	lightrail-sidecar --config /etc/lightrail/config.yaml
+//	lightrail-sidecar --install-redirect --config /etc/lightrail/config.yaml
 //	lightrail-sidecar --validate --config config.yaml
 //	lightrail-sidecar --seal --key-env LIGHTRAIL_FILE_KEY [--output f] < plaintext.json
 //	lightrail-sidecar --version
 func main() {
 	configPath := flag.String("config", "/etc/lightrail/config.yaml", "path to the configuration file")
+	installRedirect := flag.Bool("install-redirect", false, "install the transparent netfilter redirect rules in the current network namespace and exit (Linux, requires root/CAP_NET_ADMIN)")
 	validate := flag.Bool("validate", false, "validate the configuration file and exit")
 	sealMode := flag.Bool("seal", false, "read plaintext secrets as a JSON object from stdin and write them encrypted (requires --key-env or --key-file)")
 	keyEnv := flag.String("key-env", "", "environment variable holding the encryption key (for --seal)")
@@ -36,6 +39,8 @@ func main() {
 		fmt.Printf("lightrail %s\n", version.Version)
 	case *sealMode:
 		seal(*keyEnv, *keyFile, *output)
+	case *installRedirect:
+		installRedirectRules(*configPath)
 	case *validate:
 		validateConfig(*configPath)
 	default:
@@ -52,6 +57,26 @@ func validateConfig(path string) {
 		os.Exit(1)
 	}
 	fmt.Println("configuration is valid")
+}
+
+// installRedirectRules programs the transparent netfilter rules that steer
+// outbound TCP into Lightrail's listener and reject non-DNS UDP so QUIC
+// clients fall back to TCP. Intended as a one-shot privileged step (init
+// container, Compose one-shot service) in the network namespace the sidecar
+// and workload share: it exits after installing the rules, so the sidecar
+// itself keeps running as the unprivileged nonroot user. The listener port
+// comes from the same config file the sidecar serves with.
+func installRedirectRules(path string) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := redirect.Install(redirect.Config{Port: cfg.Port, ExemptUID: redirect.DefaultUID}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Printf("lightrail redirect rules installed (listener port %d)\n", cfg.Port)
 }
 
 // seal reads plaintext secrets from stdin as a JSON object

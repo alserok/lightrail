@@ -1,0 +1,123 @@
+# Egress policy for the LangChain/LangGraph agent demo. Validate locally with:
+#   go run ./cmd/lightrail-sidecar --validate --config examples/langchain/lightrail/config.yaml
+#
+# Rules match on the HTTP Host header (plain HTTP) or TLS SNI (HTTPS).
+# Everything that matches no rule is denied.
+port: 15001
+log_level: info
+throughput:
+  max_concurrent_connections: 64
+
+# Shared response cache (Redis) for rules that set cache_ttl.
+cache:
+  backend: redis
+  redis:
+    addr: redis:6379
+
+# Secrets come from the Vault dev server. The agent never sees either token:
+# Lightrail fetches them at request time and overwrites the Authorization
+# header (including the placeholder key the OpenAI SDK sends) before egress.
+secrets_provider:
+  - provider:
+      vault:
+        address: "http://vault:8200"
+        auth:
+          method: token
+          token_env: VAULT_TOKEN
+    bindings:
+      - name: api-token
+        endpoint: { type: exact, value: mcp }
+        ref: "vault://secret/data/lightrail/api-token#value"
+        inject:
+          header: Authorization
+          prefix: "Bearer "
+      - name: openai-api-token
+        endpoint: { type: exact, value: api.openai.com }
+        ref: "vault://secret/data/lightrail/api-token#value"
+        inject:
+          header: Authorization
+          prefix: "Bearer "
+
+rules:
+  # The mock Ollama server. ChatOllama streams NDJSON through here.
+  - endpoint:
+      type: exact
+      value: ollama
+    rule:
+      upstream_timeout: 300s
+      max_request_bytes: 1048576
+      max_response_bytes: 33554432
+
+  # The MCP tool server: JSON-RPC envelope validated, PII masked both ways,
+  # Authorization injected from Vault.
+  - endpoint:
+      type: exact
+      value: mcp
+    rule:
+      upstream_timeout: 30s
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+      masking:
+        - name: mask-pii
+          direction: both
+          pii: [email, credit_card]
+      schema:
+        type: object
+        required: [jsonrpc, method]
+        properties:
+          jsonrpc:
+            const: "2.0"
+          method:
+            type: string
+          id:
+            oneOf:
+              - type: string
+              - type: integer
+          params:
+            type: object
+        additionalProperties: true
+
+  # OpenAI-compatible LLM endpoint used by LangChain's ChatOpenAI through the
+  # real OpenAI SDK (httpx). TLS is intercepted (MITM) because this rule lists
+  # mitm_hosts: Lightrail terminates the SDK's TLS with a leaf certificate
+  # minted by the demo CA, injects the Vault credential, validates the
+  # chat-completions request body against the schema, and re-encrypts to the
+  # upstream. Streaming SSE responses are relayed incrementally (no response
+  # body masking on this rule; response masking would require buffering).
+  - endpoint:
+      type: exact
+      value: api.openai.com
+    rule:
+      upstream_timeout: 300s
+      max_request_bytes: 1048576
+      max_response_bytes: 16777216
+      mitm_hosts: [api.openai.com]
+      mitm_ca_cert: /etc/lightrail/certs/ca.crt
+      mitm_ca_key: /etc/lightrail/certs/ca.key
+      schema:
+        type: object
+        required: [model, messages]
+        properties:
+          model:
+            type: string
+          messages:
+            type: array
+          stream:
+            type: boolean
+          tools:
+            type: array
+        additionalProperties: true
+
+  # External target for the agent's HTTP tool. HTTPS here is plain TLS
+  # passthrough (no mitm_hosts) and responses are cached in Redis for a minute.
+  - endpoint:
+      type: exact
+      value: example.com
+    rule:
+      upstream_timeout: 30s
+      max_request_bytes: 1048576
+      max_response_bytes: 8388608
+      cache_ttl: 60s
+
+  # No rule for www.example.com on purpose: it resolves to the same address
+  # but matches nothing, so the agent's call to it is denied.

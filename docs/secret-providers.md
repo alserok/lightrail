@@ -46,7 +46,19 @@ backend entry, initialized lazily only when a binding actually references it.
 - `query: token` — adds a query parameter.
 - `body: params.api_key` — sets a dotted JSON path to the secret as a JSON string (injected before schema validation).
 
+Request masking runs before injection, so brokered secrets are never redacted.
+
 `inject.env` and `inject.metadata` are rejected at config validation for outbound HTTP.
+
+A binding may set an optional `ttl` (duration); resolved values are cached in
+process memory for that long and re-fetched after expiry. `env://` references
+are always read directly.
+
+HTTPS requests require TLS interception: a binding (or schema/masking rule) on
+an HTTPS host is enforced only when the host is listed in the matched rule's
+`mitm_hosts` and the CA is configured. Otherwise TLS passes through untouched
+and the matched rule rejects the connection rather than forwarding it without
+the credential or inspection.
 
 ## Providers
 

@@ -57,7 +57,13 @@ your agent.** For every connection it:
   JSON-RPC and MCP envelopes included.
 - **Redacts PII** on the way out and on the way back: headers, query params,
   JSON paths, custom regexes, and seven built-in detectors (email, credit
-  card, SSN, phone, IP, JWT, API key).
+  card, SSN, phone, IP, JWT, API key). Masking runs before secret injection
+  and before cache storage, so brokered credentials are never redacted and
+  cached responses are already masked.
+- **Streams LLM responses.** SSE (`text/event-stream`) and NDJSON/JSONL
+  responses relay chunk-by-chunk with `max_response_bytes` still bounding the
+  stream; response body masking buffers within that bound, and streams are
+  never cached.
 - **Caches responses** per rule — in-process, Redis, or embedded on-disk.
 - **Traces everything** over OpenTelemetry, with stable JSON error codes you
   can alert on.
@@ -72,16 +78,27 @@ flowchart TD
     A[app containers] -->|egress TCP| B[(netfilter redirect<br/>pod netns)]
     B --> C[Lightrail transparent listener]
     C --> D{rule match?}
-    D -- no --> E[deny: egress_denied]
-    D -- yes --> F[resolve secrets]
-    F --> G[validate JSON Schema]
-    G -- invalid --> H[403 schema_validation_failed]
-    G -- valid --> I[upstream TLS/mTLS]
-    C --> J[OpenTelemetry traces]
+    D -- no --> E[403 egress_denied]
+    D -- yes --> F[mask request]
+    F --> G[inject secrets]
+    G -- unavailable --> H[502 secret_resolution_failed]
+    G --> I[validate JSON Schema]
+    I -- invalid --> J[403 schema_validation_failed]
+    I -- valid --> K{cache lookup}
+    K -- hit --> L[serve cached response]
+    K -- miss --> M[upstream dial / TLS]
+    M --> N[mask response]
+    N --> O[store 2xx in cache<br/>when cache_ttl is set]
+    O --> P[write response to client]
+    N --> P
+    L --> P
+    C --> Q[OpenTelemetry traces & metrics]
 ```
 
-TLS passes through untouched unless a host is listed in `mitm_hosts`, so most
-egress stays end-to-end encrypted.
+Streaming SSE/NDJSON responses without response body masking take a chunked
+incremental path instead of the cache/store path. TLS passes through untouched
+unless a host is listed in `mitm_hosts`, so most egress stays end-to-end
+encrypted.
 
 ## Quick start
 
@@ -129,7 +146,10 @@ Everything else is optional. [`examples/`](examples/) ships ready-to-validate
 configs for every secret provider, a deny-all starter, and full Docker Compose
 and Kubernetes stacks — including an [agent demo](examples/docker/) with a
 mock Ollama-compatible LLM, MCP and curl tools, Vault-brokered secrets, and
-Redis caching behind a transparent sidecar the agent knows nothing about.
+Redis caching behind a transparent sidecar the agent knows nothing about, and
+a [real LangChain + LangGraph demo](examples/langchain/) running `ChatOpenAI`
+(HTTPS TLS interception), `ChatOllama`, and `create_agent` with SSE/NDJSON
+streaming.
 
 ## Deploy
 
@@ -144,6 +164,10 @@ docker pull ghcr.io/alserok/lightrail:latest
 # AI agent with a mock Ollama-compatible LLM + MCP + curl tools, Vault secrets
 # and Redis caching, behind a transparent sidecar (the agent has no idea any of it exists)
 docker compose -f examples/docker/docker-compose.yml up
+
+# Real LangChain + LangGraph SDKs (ChatOpenAI over intercepted TLS, ChatOllama,
+# create_agent) through the same transparent sidecar; proves SSE/NDJSON streaming
+docker compose -f examples/langchain/docker-compose.yml up --build
 
 # Same agent demo on Kubernetes: mock LLM + MCP + Vault + Redis + sidecar
 kubectl apply -f examples/kubernetes/agent/
@@ -172,10 +196,12 @@ The pod spec and RBAC are in [docs/kubernetes.md](docs/kubernetes.md).
 
 ## Status
 
-Works today: transparent Linux capture, SNI-based TLS matching (MITM only for
-hosts you configure), HTTP/1.x request parsing with JSON Schema validation,
-secret brokering, masking, response caching, OpenTelemetry tracing and
-metrics, and manual Kubernetes injection.
+Works today: transparent Linux capture (IPv4 and IPv6 `SO_ORIGINAL_DST`),
+SNI-based TLS matching (MITM only for hosts you configure), HTTP/1.x request
+parsing with JSON Schema validation, incremental SSE/NDJSON streaming (body
+masking buffers the stream for bounded event/line inspection), secret
+brokering, masking, response caching, OpenTelemetry tracing and metrics, and
+manual Kubernetes injection.
 
 **Not yet implemented:** HTTP/2, gRPC, SQL, WebSocket.
 
@@ -183,8 +209,12 @@ metrics, and manual Kubernetes injection.
 
 - Secret values never appear in configuration; only references do.
 - Injection is fail-closed: a missing or empty secret blocks the request.
+- Request masking runs before secret injection; response masking runs before
+  cache storage and client delivery, so cached entries are already redacted.
 - Secrets are redacted from structured logs.
 - Config is strictly validated at startup (`lightrail-sidecar --validate --config …` runs the same checks pre-deploy).
+- `--install-redirect` is a one-shot privileged step (root/`NET_ADMIN`, pure-Go
+  nftables); the sidecar itself runs unprivileged as uid `65532`.
 - One binary, no control plane — configuration travels through GitOps/CI.
 
 See [SECURITY.md](SECURITY.md) for the full model and threat notes.

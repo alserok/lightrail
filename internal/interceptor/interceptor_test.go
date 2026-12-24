@@ -1,129 +1,473 @@
 package interceptor
 
 import (
-	"bytes"
-	"encoding/binary"
-	e "errors"
+	"bufio"
+	"context"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/alserok/lightrail/internal/errors"
-	"github.com/alserok/lightrail/internal/interceptor/tls"
-	"github.com/alserok/lightrail/internal/utils/readers"
+	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/logger"
+	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
+	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-func TestParseClientHelloSNI(t *testing.T) {
-	tests := []struct {
-		name string
-		data []byte
-		want string
-		ok   bool
-	}{
-		{"host name", clientHello("api.example.com"), "api.example.com", true},
-		{"no server name extension", clientHello(""), "", false},
-		{"truncated", truncate(clientHello("api.example.com")), "", false},
-		{"not a client hello", clientHelloWithType(0x02, "api.example.com"), "", false},
-		{"garbage", []byte("GET / HTTP/1.1\r\n"), "", false},
+func unvalidatedRule(host string) config.Rule {
+	return config.Rule{
+		Endpoint: config.Endpoint{Value: host},
+		Rule: &config.TrafficRule{
+			MaxRequestBytes: 1024,
+			UpstreamTimeout: config.Duration(5 * time.Second),
+		},
 	}
+}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tls.ParseClientHelloSNI(tc.data)
-			if ok != tc.ok || got != tc.want {
-				t.Fatalf("parseClientHelloSNI() = %q, %v; want %q, %v", got, ok, tc.want, tc.ok)
+func newTestInterceptor(t *testing.T, cfg *config.Config) *interceptor {
+	t.Helper()
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	ctx := logger.WrapContext(t.Context(), logger.UnwrapContext(t.Context()))
+	i, err := NewInterceptor(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewInterceptor() error = %v", err)
+	}
+	t.Cleanup(func() { _ = i.Close() })
+	return i
+}
+
+func startUpstream(t *testing.T, response string) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
 			}
-		})
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				if req.Body != nil {
+					_, _ = io.Copy(io.Discard, req.Body)
+					_ = req.Body.Close()
+				}
+				_, _ = io.WriteString(conn, response)
+			}(conn)
+		}
+	}()
+	return listener.Addr().String()
+}
+
+func sendToHTTPHandler(t *testing.T, h interface {
+	Handle(context.Context, net.Conn, *bufio.Reader, string, ...[]byte) error
+}, upstream, raw string) (*http.Response, string) {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- h.Handle(t.Context(), server, bufio.NewReader(server), upstream)
+	}()
+	go func() {
+		_, _ = io.WriteString(client, raw)
+	}()
+	if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline() error = %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse() error = %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle() did not finish")
+	}
+	return resp, string(body)
+}
+
+func TestNewInterceptorWiresHandlersAndCompilesMasking(t *testing.T) {
+	const response = "HTTP/1.1 200 OK\r\nX-Api-Key: sk-live-abcdef123456\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+	upstream := startUpstream(t, response)
+
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{{
+		Endpoint: config.Endpoint{Value: "api.example.com"},
+		Rule: &config.TrafficRule{
+			MaxRequestBytes:  1024,
+			MaxResponseBytes: 1024,
+			UpstreamTimeout:  config.Duration(5 * time.Second),
+			Masking: []config.MaskRule{{
+				Headers: []string{"X-Api-Key"},
+			}},
+		},
+	}}
+	i := newTestInterceptor(t, cfg)
+	if i.tlsHandler == nil || i.httpHandler == nil || i.rawHandler == nil {
+		t.Fatal("NewInterceptor() left a protocol handler unset")
+	}
+
+	resp, body := sendToHTTPHandler(t, i.httpHandler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK || body != "ok" {
+		t.Fatalf("response = %d %q, want 200 ok", resp.StatusCode, body)
+	}
+	if key := resp.Header.Get("X-Api-Key"); key != "****3456" {
+		t.Fatalf("X-Api-Key = %q, want masked header", key)
 	}
 }
 
-func TestReadLimited(t *testing.T) {
-	if data, err := readers.ReadLimited(nil, 10); err != nil || data != nil {
-		t.Fatalf("readLimited(nil) = %v, %v", data, err)
+func TestNewInterceptorErrorsOnInvalidRuleConfiguration(t *testing.T) {
+	t.Run("masking", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Rules = []config.Rule{{
+			Endpoint: config.Endpoint{Value: "api.example.com"},
+			Rule: &config.TrafficRule{
+				Masking: []config.MaskRule{{Patterns: []string{"("}}},
+			},
+		}}
+		_, err := NewInterceptor(t.Context(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "masking") {
+			t.Fatalf("NewInterceptor() error = %v, want masking error", err)
+		}
+	})
+
+	t.Run("mitm", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Rules = []config.Rule{{
+			Endpoint: config.Endpoint{Value: "api.example.com"},
+			Rule: &config.TrafficRule{
+				MITMHosts:  []string{"api.example.com"},
+				MITMCACert: "missing-ca.crt",
+				MITMCACKey: "missing-ca.key",
+			},
+		}}
+		_, err := NewInterceptor(t.Context(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "mitm") {
+			t.Fatalf("NewInterceptor() error = %v, want mitm error", err)
+		}
+	})
+
+	t.Run("cache", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Cache = config.CacheConfig{Backend: "unknown"}
+		_, err := NewInterceptor(t.Context(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "cache") {
+			t.Fatalf("NewInterceptor() error = %v, want cache error", err)
+		}
+	})
+}
+
+func TestInterceptorSetSecretResolverReachesHTTPHandler(t *testing.T) {
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
 	}
-	if data, err := readers.ReadLimited(strings.NewReader("hello"), 5); err != nil || string(data) != "hello" {
-		t.Fatalf("readLimited() = %q, %v", data, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	auth := make(chan string, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		auth <- req.Header.Get("Authorization")
+		_, _ = io.WriteString(conn, response)
+	}()
+
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{unvalidatedRule("api.example.com")}
+	i := newTestInterceptor(t, cfg)
+	resolver, err := secretproviders.NewResolver([]config.SecretBinding{{
+		Name:     "token",
+		Endpoint: config.Endpoint{Value: "api.example.com"},
+		Ref:      "aws-sm://token",
+		Inject:   config.SecretInject{Header: "Authorization", Prefix: "Bearer "},
+	}}, map[string]secretproviders.Provider{
+		"aws-sm": staticBackend{value: []byte("secret-value")},
+	})
+	if err != nil {
+		t.Fatalf("NewResolver() error = %v", err)
 	}
-	if _, err := readers.ReadLimited(strings.NewReader("hello"), 4); !e.Is(err, errors.ErrBodyTooLarge) {
-		t.Fatalf("readLimited(too large) error = %v", err)
+	i.SetSecretResolver(resolver)
+
+	resp, body := sendToHTTPHandler(t, i.httpHandler, listener.Addr().String(), "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK || body != "ok" {
+		t.Fatalf("response = %d %q, want 200 ok", resp.StatusCode, body)
+	}
+	select {
+	case got := <-auth:
+		if got != "Bearer secret-value" {
+			t.Fatalf("Authorization = %q, want injected secret", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive request")
 	}
 }
 
-func TestWriteJSONError(t *testing.T) {
-	var buf bytes.Buffer
-	writeJSONError(&buf, http.StatusForbidden, "egress_denied", "no matching egress rule")
+type staticBackend struct {
+	value []byte
+}
 
-	out := buf.String()
-	for _, want := range []string{
-		"HTTP/1.1 403 Forbidden",
-		"Content-Type: application/json",
-		`"code":"egress_denied"`,
-		`"message":"no matching egress rule"`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("writeJSONError() = %q, want %q", out, want)
+func (b staticBackend) Get(context.Context, string) ([]byte, error) {
+	return append([]byte(nil), b.value...), nil
+}
+
+func TestNilInterceptorSettersAreSafe(t *testing.T) {
+	var i *interceptor
+	i.SetMetrics(nil)
+	i.SetSecretResolver(nil)
+	if err := i.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestNewCacheStore(t *testing.T) {
+	store, err := newCacheStore(config.CacheConfig{})
+	if err != nil || store == nil {
+		t.Fatalf("newCacheStore(default) = %v, %v", store, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if _, err := newCacheStore(config.CacheConfig{Backend: "redis"}); err == nil {
+		t.Fatal("newCacheStore(redis without settings) error = nil")
+	}
+	if _, err := newCacheStore(config.CacheConfig{Backend: "pebble"}); err == nil {
+		t.Fatal("newCacheStore(pebble without settings) error = nil")
+	}
+	if _, err := newCacheStore(config.CacheConfig{Backend: "bogus"}); err == nil {
+		t.Fatal("newCacheStore(bogus) error = nil")
+	}
+}
+
+func TestInterceptorRunAcceptsAndStops(t *testing.T) {
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	cfg := config.Default()
+	cfg.Port = port
+	cfg.Rules = []config.Rule{unvalidatedRule("api.example.com")}
+	i := newTestInterceptor(t, cfg)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- i.Run(ctx)
+	}()
+
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	deadline := time.Now().Add(2 * time.Second)
+	var conn net.Conn
+	for {
+		conn, err = net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("interceptor never accepted on %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = conn.Close()
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not stop after context cancellation")
+	}
+}
+
+// --- metrics wiring tests -------------------------------------------------
+
+func withMetrics(t *testing.T, i *interceptor) func() metricdata.ResourceMetrics {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prev)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	r, err := metricsotel.NewRecorder("test")
+	if err != nil {
+		t.Fatalf("NewRecorder() error = %v", err)
+	}
+	i.SetMetrics(r)
+
+	return func() metricdata.ResourceMetrics {
+		t.Helper()
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			t.Fatalf("Collect() error = %v", err)
+		}
+		return rm
+	}
+}
+
+func metricSum(t *testing.T, rm metricdata.ResourceMetrics, name string, want map[string]string) int64 {
+	t.Helper()
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != name {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				t.Fatalf("metric %q is %T; want Sum[int64]", name, m.Data)
+			}
+			var total int64
+			for _, dp := range sum.DataPoints {
+				if attrsMatch(dp.Attributes, want) {
+					total += dp.Value
+				}
+			}
+			return total
 		}
 	}
+	return 0
 }
 
-func TestWriteJSONErrorIgnoresWriterFailure(t *testing.T) {
-	writeJSONError(failingWriter{}, http.StatusForbidden, "code", "message")
+func attrsMatch(set attribute.Set, want map[string]string) bool {
+	for k, v := range want {
+		got, ok := set.Value(attribute.Key(k))
+		if !ok || got.AsString() != v {
+			return false
+		}
+	}
+	return true
 }
 
-type failingWriter struct{}
-
-func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
-
-func truncate(data []byte) []byte {
-	return data[:len(data)-1]
+func awaitRequests(t *testing.T, gather func() metricdata.ResourceMetrics, n int64) metricdata.ResourceMetrics {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var rm metricdata.ResourceMetrics
+	for time.Now().Before(deadline) {
+		rm = gather()
+		if total := metricSum(t, rm, "lightrail.requests", nil); total >= n {
+			return rm
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("request counter never reached %d", n)
+	return rm
 }
 
-func clientHello(serverName string) []byte {
-	return clientHelloWithType(0x01, serverName)
-}
+func TestMetricsAllowedAndDeniedRequests(t *testing.T) {
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+	upstream := startUpstream(t, response)
 
-func clientHelloWithType(handshakeType byte, serverName string) []byte {
-	var body []byte
-	body = append(body, 0x03, 0x03)                        // legacy_version
-	body = append(body, bytes.Repeat([]byte{0x01}, 32)...) // random
-	body = append(body, 0x00)                              // session_id length
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{unvalidatedRule("api.example.com")}
+	i := newTestInterceptor(t, cfg)
+	gather := withMetrics(t, i)
 
-	body = appendUint16(body, 2) // cipher_suites length
-	body = append(body, 0x13, 0x01)
-
-	body = append(body, 1) // compression_methods length
-	body = append(body, 0)
-
-	var extensions []byte
-	if serverName != "" {
-		name := []byte(serverName)
-
-		var serverNameList []byte
-		serverNameList = appendUint16(serverNameList, uint16(1+2+len(name))) // list length
-		serverNameList = append(serverNameList, 0)                           // host_name type
-		serverNameList = appendUint16(serverNameList, uint16(len(name)))
-		serverNameList = append(serverNameList, name...)
-
-		extensions = appendUint16(extensions, 0) // server_name extension
-		extensions = appendUint16(extensions, uint16(len(serverNameList)))
-		extensions = append(extensions, serverNameList...)
+	resp, body := sendToHTTPHandler(t, i.httpHandler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK || body != "ok" {
+		t.Fatalf("allowed response = %d %q", resp.StatusCode, body)
+	}
+	rm := awaitRequests(t, gather, 1)
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"host": "api.example.com", "method": "GET", "result": metricsotel.ResultAllowed,
+	}); got != 1 {
+		t.Errorf("allowed requests = %d, want 1", got)
+	}
+	if got := metricSum(t, rm, "lightrail.requests", nil); got != 1 {
+		t.Errorf("total requests = %d, want 1 (one observer per request)", got)
 	}
 
-	body = appendUint16(body, uint16(len(extensions)))
-	body = append(body, extensions...)
-
-	handshake := []byte{handshakeType, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
-	handshake = append(handshake, body...)
-
-	record := []byte{0x16, 0x03, 0x01}
-	record = appendUint16(record, uint16(len(handshake)))
-	record = append(record, handshake...)
-	return record
+	resp, body = sendToHTTPHandler(t, i.httpHandler, upstream, "GET / HTTP/1.1\r\nHost: denied.example\r\n\r\n")
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "egress_denied") {
+		t.Fatalf("denied response = %d %q", resp.StatusCode, body)
+	}
+	rm = awaitRequests(t, gather, 2)
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"host": "denied.example", "method": "GET", "result": metricsotel.ResultDenied,
+	}); got != 1 {
+		t.Errorf("denied requests = %d, want 1", got)
+	}
+	if got := metricSum(t, rm, "lightrail.policy.failures", map[string]string{
+		"host": "denied.example", "stage": metricsotel.ResultDenied,
+	}); got != 1 {
+		t.Errorf("policy failures = %d, want 1", got)
+	}
 }
 
-func appendUint16(dst []byte, value uint16) []byte {
-	var buf [2]byte
-	binary.BigEndian.PutUint16(buf[:], value)
-	return append(dst, buf[:]...)
+func TestMetricsSchemaFailure(t *testing.T) {
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+	upstream := startUpstream(t, response)
+
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{{
+		Endpoint: config.Endpoint{Value: "api.example.com"},
+		Rule: &config.TrafficRule{
+			MaxRequestBytes: 1024,
+			UpstreamTimeout: config.Duration(5 * time.Second),
+			Schema: map[string]any{
+				"type":     "object",
+				"required": []any{"repo"},
+				"properties": map[string]any{
+					"repo": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}}
+	i := newTestInterceptor(t, cfg)
+	gather := withMetrics(t, i)
+
+	raw := "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 11\r\n\r\n{\"repo\":42}"
+	resp, body := sendToHTTPHandler(t, i.httpHandler, upstream, raw)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "schema_validation_failed") {
+		t.Fatalf("response = %d %q, want 403 schema failure", resp.StatusCode, body)
+	}
+	rm := awaitRequests(t, gather, 1)
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"host": "api.example.com", "method": "POST", "result": metricsotel.ResultSchemaFailed,
+	}); got != 1 {
+		t.Errorf("schema failed requests = %d, want 1", got)
+	}
+	if got := metricSum(t, rm, "lightrail.requests", nil); got != 1 {
+		t.Errorf("total requests = %d, want 1 (one observer per request)", got)
+	}
 }

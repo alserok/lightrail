@@ -6,8 +6,16 @@ pod spec:
 ```yaml
 initContainers:
   - name: lightrail-redirect
-    image: ...
-    command: ["/install-redirect.sh"]   # installs netfilter rules in the pod netns
+    image: ghcr.io/alserok/lightrail:latest   # same image, one-shot install mode
+    args: ["--install-redirect", "--config", "/etc/lightrail/config.yaml"]
+    securityContext:
+      runAsUser: 0
+      capabilities:
+        add: ["NET_ADMIN"]
+    volumeMounts:
+      - name: config
+        mountPath: /etc/lightrail
+        readOnly: true
 containers:
   - name: app
     image: my-app
@@ -17,15 +25,22 @@ containers:
     volumeMounts:
       - name: config
         mountPath: /etc/lightrail
+        readOnly: true
     securityContext:
       runAsNonRoot: true
-      capabilities:
-        add: ["NET_ADMIN"]   # only needed if the sidecar installs its own redirect
 volumes:
   - name: config
     configMap:
       name: lightrail-config
 ```
+
+The init container uses Lightrail itself in `--install-redirect` mode: it reads
+the listener port from the config, programs the pod's network namespace with
+pure-Go nftables over netlink, and exits. It is the only step that needs root
+and `NET_ADMIN`; the sidecar runs unprivileged (`runAsNonRoot`, uid `65532`).
+Because the sidecar starts only after init containers finish, an init container
+that also waits on other services should run after those waits and install the
+redirect rules last.
 
 Run the sidecar inside the target network namespace (`hostNetwork` or shared
 pod netns) so redirected egress reaches its listener.
@@ -33,8 +48,9 @@ pod netns) so redirected egress reaches its listener.
 ## Prerequisites
 
 - Kubernetes v1.25+
-- The pod's service account needs `NET_ADMIN` capability (or the init
-  container runs as root) to install redirect rules.
+- A Linux node/kernel with nftables support. The init container needs root
+  (`runAsUser: 0`) and `NET_ADMIN` to install redirect rules; the sidecar does
+  not.
 - For `k8s://` secret references, the Lightrail service account needs `get`
   permission on Secrets in the configured namespace.
 

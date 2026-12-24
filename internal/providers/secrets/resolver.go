@@ -3,7 +3,7 @@ package secrets
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	e "errors"
 	"fmt"
 	"io"
 	"net/textproto"
@@ -15,11 +15,8 @@ import (
 	"time"
 
 	"github.com/alserok/lightrail/internal/config"
-)
-
-var (
-	ErrUnsupportedScheme = errors.New("unsupported secret reference scheme")
-	ErrProviderMissing   = errors.New("secret provider is not configured")
+	"github.com/alserok/lightrail/internal/errors"
+	"github.com/alserok/lightrail/internal/utils/matchers"
 )
 
 // Resolver resolves configured bindings and injects their values into HTTP
@@ -66,7 +63,7 @@ func NewResolver(bindings []config.SecretBinding, backends map[string]Provider) 
 
 	for _, binding := range bindings {
 		if strings.TrimSpace(binding.Name) == "" {
-			return nil, errors.New("secret binding name is empty")
+			return nil, e.New("secret binding name is empty")
 		}
 		if _, exists := r.bindings[binding.Name]; exists {
 			return nil, fmt.Errorf("duplicate secret binding %q", binding.Name)
@@ -76,7 +73,7 @@ func NewResolver(bindings []config.SecretBinding, backends map[string]Provider) 
 			return nil, fmt.Errorf("binding %q: %w", binding.Name, err)
 		}
 		if scheme != "env" && r.backends[scheme] == nil {
-			return nil, fmt.Errorf("%w: %s", ErrProviderMissing, scheme)
+			return nil, fmt.Errorf("%w: %s", errors.ErrProviderMissing, scheme)
 		}
 		r.bindings[binding.Name] = binding
 	}
@@ -120,7 +117,7 @@ func (r *Resolver) Inject(ctx context.Context, host string, reqURL *url.URL, hea
 			headers[headerName] = []string{binding.Inject.Prefix + string(value)}
 		case binding.Inject.Query != "":
 			if reqURL == nil {
-				return nil, nil, errors.New("query injection requires an HTTP URL")
+				return nil, nil, e.New("query injection requires an HTTP URL")
 			}
 			query := reqURL.Query()
 			query.Set(binding.Inject.Query, binding.Inject.Prefix+string(value))
@@ -132,9 +129,9 @@ func (r *Resolver) Inject(ctx context.Context, host string, reqURL *url.URL, hea
 				return nil, nil, fmt.Errorf("inject binding %q into JSON body: %w", binding.Name, err)
 			}
 		case binding.Inject.Env != "":
-			return nil, nil, errors.New("environment injection is not supported for outbound HTTP requests")
+			return nil, nil, e.New("environment injection is not supported for outbound HTTP requests")
 		case binding.Inject.Metadata != "":
-			return nil, nil, errors.New("metadata injection is not supported for outbound HTTP requests")
+			return nil, nil, e.New("metadata injection is not supported for outbound HTTP requests")
 		default:
 			return nil, nil, fmt.Errorf("binding %q has no supported injection target", binding.Name)
 		}
@@ -150,32 +147,13 @@ func endpointMatches(endpoint config.Endpoint, host string) bool {
 	}
 	switch strings.ToLower(strings.TrimSpace(*endpoint.Type)) {
 	case "wildcard":
-		return wildcardMatch(pattern, host)
+		return matchers.Wildcard(pattern, host)
 	case "regexp":
 		matched, err := regexp.MatchString("(?i)"+pattern, host)
 		return err == nil && matched
 	default:
 		return false
 	}
-}
-
-func wildcardMatch(pattern, host string) bool {
-	if !strings.Contains(pattern, "*") {
-		return pattern == host
-	}
-	parts := strings.Split(pattern, "*")
-	if !strings.HasPrefix(host, parts[0]) {
-		return false
-	}
-	host = host[len(parts[0]):]
-	for _, part := range parts[1 : len(parts)-1] {
-		index := strings.Index(host, part)
-		if index < 0 {
-			return false
-		}
-		host = host[index+len(part):]
-	}
-	return strings.HasSuffix(host, parts[len(parts)-1])
 }
 
 func (r *Resolver) resolve(ctx context.Context, binding config.SecretBinding) ([]byte, error) {
@@ -189,7 +167,7 @@ func (r *Resolver) resolve(ctx context.Context, binding config.SecretBinding) ([
 			return nil, fmt.Errorf("environment secret %q is not set", backendRef)
 		}
 		if value == "" {
-			return nil, errors.New("provider returned an empty secret")
+			return nil, e.New("provider returned an empty secret")
 		}
 		return []byte(value), nil
 	}
@@ -208,14 +186,14 @@ func (r *Resolver) resolve(ctx context.Context, binding config.SecretBinding) ([
 
 	backend := r.backends[scheme]
 	if backend == nil {
-		return nil, fmt.Errorf("%w: %s", ErrProviderMissing, scheme)
+		return nil, fmt.Errorf("%w: %s", errors.ErrProviderMissing, scheme)
 	}
 	value, err := backend.Get(ctx, backendRef)
 	if err != nil {
 		return nil, fmt.Errorf("fetch from %s: %w", scheme, err)
 	}
 	if len(value) == 0 {
-		return nil, errors.New("provider returned an empty secret")
+		return nil, e.New("provider returned an empty secret")
 	}
 
 	value = append([]byte(nil), value...)
@@ -238,13 +216,13 @@ func (r *Resolver) resolve(ctx context.Context, binding config.SecretBinding) ([
 func parseReference(ref string) (scheme, backendRef string, err error) {
 	u, err := url.Parse(strings.TrimSpace(ref))
 	if err != nil || u.Scheme == "" {
-		return "", "", ErrUnsupportedScheme
+		return "", "", errors.ErrUnsupportedScheme
 	}
 	scheme = strings.ToLower(u.Scheme)
 	switch scheme {
 	case "vault", "aws-sm", "gcp-sm", "azure-kv", "k8s", "file", "env":
 	default:
-		return "", "", fmt.Errorf("%w: %s", ErrUnsupportedScheme, scheme)
+		return "", "", fmt.Errorf("%w: %s", errors.ErrUnsupportedScheme, scheme)
 	}
 	switch scheme {
 	case "vault":
@@ -252,7 +230,7 @@ func parseReference(ref string) (scheme, backendRef string, err error) {
 		// field selects the key in the KV v2 data object.
 		backendRef = strings.TrimPrefix(ref, "vault://")
 		if backendRef == "" {
-			return "", "", fmt.Errorf("%w: empty Vault path", ErrUnsupportedScheme)
+			return "", "", fmt.Errorf("%w: empty Vault path", errors.ErrUnsupportedScheme)
 		}
 	case "aws-sm":
 		backendRef = strings.TrimPrefix(ref, "aws-sm://")
@@ -266,19 +244,19 @@ func parseReference(ref string) (scheme, backendRef string, err error) {
 		backendRef = strings.TrimPrefix(ref, scheme+"://")
 	}
 	if strings.TrimSpace(backendRef) == "" {
-		return "", "", fmt.Errorf("%w: empty reference", ErrUnsupportedScheme)
+		return "", "", fmt.Errorf("%w: empty reference", errors.ErrUnsupportedScheme)
 	}
 	return scheme, backendRef, nil
 }
 
 func injectJSONPath(body []byte, path, value string) ([]byte, error) {
 	if len(body) == 0 {
-		return nil, errors.New("JSON body injection requires a non-empty JSON object")
+		return nil, e.New("JSON body injection requires a non-empty JSON object")
 	}
 	parts := strings.Split(path, ".")
 	for _, part := range parts {
 		if part == "" || strings.ContainsAny(part, "[]") {
-			return nil, errors.New("body target must be a dotted object path")
+			return nil, e.New("body target must be a dotted object path")
 		}
 	}
 
@@ -288,17 +266,21 @@ func injectJSONPath(body []byte, path, value string) ([]byte, error) {
 	if err := decoder.Decode(&root); err != nil {
 		return nil, fmt.Errorf("decode JSON body: %w", err)
 	}
+
 	var trailing any
 	if err := decoder.Decode(&trailing); err == nil {
-		return nil, errors.New("JSON body contains multiple values")
-	} else if !errors.Is(err, io.EOF) {
+		return nil, e.New("JSON body contains multiple values")
+	} else if !e.Is(err, io.EOF) {
 		return nil, fmt.Errorf("decode trailing JSON body: %w", err)
 	}
+
 	object, ok := root.(map[string]any)
 	if !ok {
-		return nil, errors.New("JSON body injection requires an object")
+		return nil, e.New("JSON body injection requires an object")
 	}
+
 	current := object
+
 	for _, part := range parts[:len(parts)-1] {
 		next, ok := current[part]
 		if !ok {
@@ -313,10 +295,12 @@ func injectJSONPath(body []byte, path, value string) ([]byte, error) {
 		}
 		current = child
 	}
+
 	current[parts[len(parts)-1]] = value
 	encoded, err := json.Marshal(root)
 	if err != nil {
 		return nil, fmt.Errorf("encode JSON body: %w", err)
 	}
+
 	return encoded, nil
 }

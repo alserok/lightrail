@@ -41,3 +41,11 @@ var ErrMaskingFailed = errors.New("masking failed")
 
 // ErrNotFound is returned when a key is absent or has expired.
 var ErrNotFound = errors.New("cache: entry not found")
+
+var (
+	ErrUnsupportedScheme = errors.New("unsupported secret reference scheme")
+	ErrProviderMissing   = errors.New("secret provider is not configured")
+	// ErrSecretResolutionFailed means a configured secret binding could not be
+	// resolved or injected, so the request was not forwarded.
+	ErrSecretResolutionFailed = errors.New("secret resolution failed")
+)

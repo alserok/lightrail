@@ -267,12 +267,30 @@ func (m *RuleMasker) MaskResponse(headers http.Header, body []byte) ([]byte, err
 		return body, nil
 	}
 
-	for i := range m.responseRules {
-		m.responseRules[i].maskHeaders(headers)
-	}
+	m.MaskResponseHeaders(headers)
 
 	// Non-JSON upstream responses (for example plain-text error pages) do not
 	// fail when json_paths cannot be traversed; regex/PII rules still run.
+	return maskBody(body, m.responseRules, false)
+}
+
+// MaskResponseHeaders masks configured response header values. It is safe to
+// call for streaming responses whose bodies are forwarded without buffering.
+func (m *RuleMasker) MaskResponseHeaders(headers http.Header) {
+	if m == nil {
+		return
+	}
+	for i := range m.responseRules {
+		m.responseRules[i].maskHeaders(headers)
+	}
+}
+
+// MaskResponseBody masks configured response body content without touching
+// headers.
+func (m *RuleMasker) MaskResponseBody(body []byte) ([]byte, error) {
+	if m == nil || len(m.responseRules) == 0 {
+		return body, nil
+	}
 	return maskBody(body, m.responseRules, false)
 }
 
@@ -581,11 +599,12 @@ func applyRegexToJSONStrings(node any, rule *compiledRule) (any, bool) {
 // forwarded uncompressed. An encoding that cannot be decoded fails closed
 // rather than forwarding an unmasked body.
 func MaskUpstreamResponse(masker *RuleMasker, resp *http.Response, body []byte, maxBytes int64) ([]byte, error) {
+	masker.MaskResponseHeaders(resp.Header)
+
 	// Header-only masking, or an empty body: the payload is never inspected or
 	// modified, so a compressed response is forwarded untouched.
 	if len(body) == 0 || !masker.HasResponseBodyMasking() {
-		_, err := masker.MaskResponse(resp.Header, nil)
-		return body, err
+		return body, nil
 	}
 
 	var (
@@ -613,7 +632,7 @@ func MaskUpstreamResponse(masker *RuleMasker, resp *http.Response, body []byte, 
 		return nil, fmt.Errorf("response masking does not support Content-Encoding %q", encoding)
 	}
 
-	masked, err := masker.MaskResponse(resp.Header, plain)
+	masked, err := maskResponsePayload(masker, resp.Header, plain)
 	if err != nil {
 		return nil, err
 	}
@@ -622,4 +641,113 @@ func MaskUpstreamResponse(masker *RuleMasker, resp *http.Response, body []byte, 
 		resp.Header.Del("Content-MD5")
 	}
 	return masked, nil
+}
+
+// maskResponsePayload applies response body masking. JSON path and PII rules
+// are applied event-by-event for SSE and line-by-line for NDJSON so the framing
+// of streaming protocols stays intact while complete JSON payloads inside the
+// stream are still inspected.
+func maskResponsePayload(masker *RuleMasker, headers http.Header, body []byte) ([]byte, error) {
+	mediaType := responseMediaType(headers)
+	switch mediaType {
+	case "text/event-stream":
+		return maskEventStream(masker, body)
+	case "application/x-ndjson", "application/ndjson", "application/jsonl", "application/x-jsonlines", "application/x-json-stream":
+		return maskLineJSON(masker, body)
+	default:
+		return masker.MaskResponseBody(body)
+	}
+}
+
+func responseMediaType(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	ct := strings.ToLower(strings.TrimSpace(headers.Get("Content-Type")))
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	return ct
+}
+
+// splitLine keeps the trailing line ending so masking can rewrite only the
+// content while preserving CRLF/LF and a missing final newline.
+func splitLine(line []byte) (content, ending []byte) {
+	ending = []byte("\n")
+	content = line
+	if bytes.HasSuffix(content, []byte("\n")) {
+		content = content[:len(content)-1]
+		if bytes.HasSuffix(content, []byte("\r")) {
+			content = content[:len(content)-1]
+			ending = []byte("\r\n")
+		}
+	} else {
+		ending = nil
+	}
+	return content, ending
+}
+
+func maskLineJSON(masker *RuleMasker, body []byte) ([]byte, error) {
+	if len(body) == 0 {
+		return body, nil
+	}
+
+	var out bytes.Buffer
+	lines := bytes.SplitAfter(body, []byte("\n"))
+	for _, line := range lines {
+		if len(line) == 0 {
+			continue
+		}
+		content, ending := splitLine(line)
+		if len(bytes.TrimSpace(content)) == 0 {
+			out.Write(line)
+			continue
+		}
+		masked, err := masker.MaskResponseBody(content)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(masked)
+		out.Write(ending)
+	}
+	return out.Bytes(), nil
+}
+
+func maskEventStream(masker *RuleMasker, body []byte) ([]byte, error) {
+	if len(body) == 0 {
+		return body, nil
+	}
+
+	var out bytes.Buffer
+	for _, line := range bytes.SplitAfter(body, []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		content, ending := splitLine(line)
+		if !bytes.HasPrefix(content, []byte("data:")) {
+			out.Write(line)
+			continue
+		}
+
+		rest := content[len("data:"):]
+		prefix := []byte("data:")
+		if len(rest) > 0 && rest[0] == ' ' {
+			rest = rest[1:]
+			prefix = []byte("data: ")
+		}
+		trimmed := bytes.TrimSpace(rest)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
+			out.Write(line)
+			continue
+		}
+
+		masked, err := masker.MaskResponseBody(rest)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(prefix)
+		out.Write(masked)
+		out.Write(ending)
+	}
+	return out.Bytes(), nil
 }

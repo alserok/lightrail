@@ -55,6 +55,13 @@ masking:
   `gzip`/`identity`) is rejected with `upstream`. `gzip` responses are
   decompressed, masked, and forwarded uncompressed with `Content-Encoding`
   removed.
+- **Streaming responses with body masking:** SSE (`text/event-stream`) `data:`
+  payloads are masked event-by-event and NDJSON/JSONL responses line-by-line,
+  preserving framing. Because a complete event/line must be inspected before
+  it leaves, body masking on a streaming rule buffers the full stream (still
+  bounded by `max_response_bytes`) instead of forwarding chunks incrementally;
+  header-only masking leaves the stream incremental. See
+  [Streaming responses](configuration.md#streaming-responses).
 
 ## See also
 

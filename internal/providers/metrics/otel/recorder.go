@@ -17,7 +17,7 @@ const (
 	ResultPassthrough    = "passthrough"     // relayed without inspection
 	ResultDenied         = "denied"          // no rule matched the destination
 	ResultSchemaFailed   = "schema_failed"   // body failed JSON Schema validation
-	ResultTooLarge       = "too_large"       // request body over max_request_bytes
+	ResultTooLarge       = "too_large"       // body over max_request_bytes or max_response_bytes
 	ResultInvalidRequest = "invalid_request" // malformed request or unreadable body
 	ResultSecretFailed   = "secret_failed"   // secret resolution blocked the request
 	ResultMaskFailed     = "mask_failed"     // masking could not be applied
