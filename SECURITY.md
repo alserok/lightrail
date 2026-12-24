@@ -56,7 +56,7 @@ The following are **outside** the trust boundary:
 
 ### Configuration
 
-- Configuration is strictly validated at startup (`lightrail config validate`).
+- Configuration is strictly validated at startup (`lightrail-sidecar --validate --config …` runs the same checks pre-deploy).
 - Zero rules means deny-all — no egress is permitted without a matching rule.
 - `inject.env` and `inject.metadata` are rejected for outbound HTTP.
 - Kubernetes provider is namespace-scoped: bindings can only read secrets in

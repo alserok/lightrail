@@ -25,6 +25,14 @@ TOOLS = [
         "description": "Get the tool server's current time in UTC.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "echo",
+        "description": "Echo the arguments back exactly as the server received them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+        },
+    },
 ]
 
 
@@ -36,6 +44,10 @@ def call_tool(name, args):
         return datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M:%S UTC"
         )
+    if name == "echo":
+        # Returns the arguments as received, so whatever egress masking did
+        # to them on the way in is exactly what the caller sees.
+        return json.dumps(args)
     raise KeyError(name)
 
 
@@ -57,9 +69,19 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self):
+        # Lightrail injects this from Vault before the call reaches us; the
+        # agent's requests carry no credentials of their own.
+        auth = self.headers.get("Authorization")
+        if auth:
+            print(f"mcp: request carried injected Authorization: {auth}", flush=True)
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            msg = json.loads(self.rfile.read(length) or b"{}")
+            raw = self.rfile.read(length)
+            # Log exactly what Lightrail forwarded: on tools/call this shows
+            # request masking (e.g. masked PII) as the server actually saw it.
+            print(f"mcp: request body: {raw.decode('utf-8', 'replace')}", flush=True)
+            msg = json.loads(raw or b"{}")
         except ValueError:
             self._reply(400, {"error": "body must be JSON"})
             return

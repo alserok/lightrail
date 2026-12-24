@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A tiny tool-calling agent.
 
-It reasons with an Ollama model and uses two kinds of tools:
+It reasons with an LLM (a real Ollama model or the demo's scripted mock) and
+uses two kinds of tools:
 
   * tools discovered from an MCP server (JSON-RPC over HTTP), and
   * a built-in "http_get" tool that fetches URLs, like `curl <url>`.
@@ -25,7 +26,7 @@ import urllib.request
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
 MCP_URL = os.environ.get("MCP_URL", "http://mcp:3000")
-MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
+MODEL = os.environ.get("OLLAMA_MODEL", "lightrail-mock")
 MAX_TURNS = 6
 
 DEFAULT_TASK = (
@@ -139,12 +140,64 @@ def run_tool(name, args):
         return f"request blocked: HTTP {err.code} {detail}"
 
 
+def self_check():
+    """Deterministically exercise the egress policy: one valid MCP call and
+    one invalid one.
+
+    The agent only interprets HTTP status codes and the tool's echo - it
+    still knows nothing about any proxy, makes plain HTTP calls, and would
+    work unchanged if the policy layer were removed.
+    """
+    print("agent: policy self-check (valid + invalid MCP calls)")
+
+    # A valid call whose arguments carry PII: it must pass JSON-RPC
+    # validation, and the echo tool must receive the arguments already
+    # masked - proving redaction runs before the request leaves.
+    reply = mcp_call(
+        "tools/call",
+        {
+            "name": "echo",
+            "arguments": {
+                "text": "email jane.doe@example.com, card 4242 4242 4242 4242",
+            },
+        },
+        msg_id=50,
+    )
+    echoed = "\n".join(
+        part.get("text", "") for part in reply["result"].get("content", [])
+    )
+    print(f"agent: valid call reached the tool, echoed back: {echoed}")
+    if "jane.doe" in echoed or "@" in echoed:
+        print("agent: self-check FAILED: PII reached the tool unmasked")
+    else:
+        print("agent: masking ok: PII never reached the tool unmasked")
+
+    # An invalid call: a body that is not a JSON-RPC envelope must be
+    # rejected before it ever reaches the tools.
+    data = json.dumps({"hello": "world"}).encode()
+    req = urllib.request.Request(
+        MCP_URL, data=data, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+        print("agent: self-check FAILED: invalid call was forwarded")
+    except urllib.error.HTTPError as err:
+        detail = err.read(200).decode("utf-8", "replace").strip()
+        if "schema_validation_failed" in detail:
+            print(f"agent: invalid call blocked: {detail}")
+        else:
+            print(f"agent: self-check FAILED: unexpected rejection: HTTP {err.code} {detail}")
+
+
 def main():
     task = os.environ.get("AGENT_TASK") or DEFAULT_TASK
 
     print(f"agent: model = {MODEL}")
     tools = retry(discover_tools, "the mcp server")
     print(f"agent: tools = {[t['function']['name'] for t in tools]}")
+
+    self_check()
 
     messages = [
         {
@@ -166,7 +219,7 @@ def main():
                 {"model": MODEL, "messages": messages, "tools": tools, "stream": False},
                 timeout=300,
             ),
-            "ollama",
+            "the llm backend",
         )["message"]
 
         calls = reply.get("tool_calls") or []
