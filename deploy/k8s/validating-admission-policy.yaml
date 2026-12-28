@@ -1,0 +1,81 @@
+# Admission guardrails for pods that use the Lightrail sidecar.
+#
+# Requires Kubernetes v1.30+ (ValidatingAdmissionPolicy is GA). Apply after
+# reviewing, and change failurePolicy to Ignore if your cluster cannot evaluate
+# CEL policies:
+#
+#   kubectl apply -f deploy/k8s/validating-admission-policy.yaml
+#
+# Enforced invariants for any pod using an image whose name contains
+# "lightrail":
+#   * exactly one Lightrail sidecar container and one --install-redirect init
+#     container are present;
+#   * the sidecar runs as non-root with allowPrivilegeEscalation=false, no
+#     added capabilities, and drops ALL capabilities;
+#   * the redirect init container runs as uid 0, is NOT privileged, and adds
+#     ONLY NET_ADMIN.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: lightrail-sidecar-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: lightrail-pod
+      expression: >-
+        object.spec.containers.exists(c, c.image.contains('lightrail')) ||
+        (has(object.spec.initContainers) && object.spec.initContainers.exists(c, c.image.contains('lightrail')))
+  variables:
+    - name: sidecars
+      expression: "object.spec.containers.filter(c, c.image.contains('lightrail'))"
+    - name: redirects
+      expression: >-
+        has(object.spec.initContainers)
+          ? object.spec.initContainers.filter(c, has(c.args) && c.args.exists(a, a == '--install-redirect') || has(c.command) && c.command.exists(a, a == '--install-redirect'))
+          : []
+  validations:
+    - expression: "size(variables.sidecars) == 1"
+      message: "Pods using Lightrail must run exactly one Lightrail sidecar container"
+    - expression: "size(variables.redirects) == 1"
+      message: "Pods using Lightrail must include exactly one --install-redirect init container"
+    - expression: >-
+        variables.sidecars.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+          has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+          has(c.securityContext.capabilities) &&
+          has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'ALL') &&
+          (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))
+      message: "Lightrail sidecar must run non-root, disallow privilege escalation, drop ALL capabilities, and add none"
+    - expression: >-
+        variables.redirects.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 0 &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          has(c.securityContext.capabilities) &&
+          has(c.securityContext.capabilities.add) &&
+          c.securityContext.capabilities.add.exists(cap, cap == 'NET_ADMIN') &&
+          c.securityContext.capabilities.add.all(cap, cap == 'NET_ADMIN'))
+      message: "Lightrail --install-redirect init container must run as uid 0, be non-privileged, and add only NET_ADMIN"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: lightrail-sidecar-guardrails
+spec:
+  policyName: lightrail-sidecar-guardrails
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system

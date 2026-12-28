@@ -49,18 +49,24 @@ masking:
   encrypted payload cannot be inspected. See
   [TLS interception](configuration.md#tls-interception-mitm_hosts).
 - Masking non-HTTP (raw) traffic is rejected.
-- A request body with `Content-Encoding` other than `identity` is rejected
-  when body masking applies, rather than being corrupted in place.
-- A response body with an unsupported `Content-Encoding` (anything other than
-  `gzip`/`identity`) is rejected with `upstream`. `gzip` responses are
-  decompressed, masked, and forwarded uncompressed with `Content-Encoding`
-  removed.
-- **Streaming responses with body masking:** SSE (`text/event-stream`) `data:`
-  payloads are masked event-by-event and NDJSON/JSONL responses line-by-line,
-  preserving framing. Because a complete event/line must be inspected before
-  it leaves, body masking on a streaming rule buffers the full stream (still
-  bounded by `max_response_bytes`) instead of forwarding chunks incrementally;
-  header-only masking leaves the stream incremental. See
+- Compressed request bodies (`gzip`/`x-gzip`, `deflate`, `br`, `zstd`, including
+  `Content-Encoding` lists) are decoded under `max_request_bytes` when masking
+  or validation needs the body, then forwarded uncompressed with
+  `Content-Encoding` removed. Corrupt, oversized, or unsupported encodings are
+  rejected rather than corrupted in place.
+- Response bodies with `gzip`/`x-gzip`, `deflate`, `br`, or `zstd` are decoded
+  when response schema validation or response masking needs plaintext, masked,
+  and forwarded uncompressed with `Content-Encoding` removed. Any unsupported
+  or corrupt response encoding is rejected with `upstream`/`upstream_failed`.
+- **Streaming responses with body masking:** complete SSE
+  (`text/event-stream`) `data:` payloads and NDJSON/JSONL lines are masked
+  incrementally as data arrives and flushed before the rest of the stream is
+  read, preserving framing; a partially received line is never emitted
+  unmasked. Header-only masking leaves the stream incremental too. Streams are
+  never cached. On HTTP/2, exceeding `max_response_bytes` resets the stream so
+  the client sees a truncated response. A rule that also configures
+  `response_schema` needs the complete body and therefore takes a bounded
+  buffered path. See
   [Streaming responses](configuration.md#streaming-responses).
 
 ## See also

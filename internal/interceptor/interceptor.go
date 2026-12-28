@@ -1,4 +1,4 @@
-// Package interceptor implements the transparent TCP egress data path.
+﻿// Package interceptor implements the transparent TCP egress data path.
 package interceptor
 
 import (
@@ -7,24 +7,27 @@ import (
 	e "errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/interceptor/handlers"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
-	"github.com/alserok/lightrail/internal/interceptor/handlers/http"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/http1"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/http2"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/raw"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/tls"
+	"github.com/alserok/lightrail/internal/interceptor/policies"
 	"github.com/alserok/lightrail/internal/interceptor/protocols"
 	"github.com/alserok/lightrail/internal/interceptor/remote"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
 	"github.com/alserok/lightrail/internal/logger"
-	"github.com/alserok/lightrail/internal/masking"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/providers/tracing/otel"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/masking"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -33,8 +36,7 @@ const (
 	peekTimeout = 10 * time.Second
 )
 
-// TODO:
-// 1. support databases, queues, grpc etc.
+// TODO: support databases, queues, gRPC, etc.
 
 // Interceptor accepts redirected egress connections.
 type Interceptor interface {
@@ -60,8 +62,18 @@ type rawProtocolHandler interface {
 	SetMetrics(*metricsotel.Recorder)
 }
 
-// NewInterceptor builds an interceptor and compiles the configured rules.
-func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, error) {
+// dataPlane is the immutable, swappable set of compiled handlers and cache for
+// one configuration generation.
+type dataPlane struct {
+	tlsHandler   tlsProtocolHandler
+	http1Handler httpProtocolHandler
+	http2Handler httpProtocolHandler
+	rawHandler   rawProtocolHandler
+	cache        cache.Cache
+	audit        bool
+}
+
+func compileDataPlane(ctx context.Context, cfg *config.Config, relayPool workerpool.Pool) (*dataPlane, error) {
 	v, err := validator.NewValidator(ctx, cfg.Rules)
 	if err != nil {
 		return nil, fmt.Errorf("build validator: %w", err)
@@ -72,46 +84,71 @@ func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, erro
 
 	for idx, rule := range cfg.Rules {
 		traffic := rule.Rule
-
 		if traffic != nil && len(traffic.MITMHosts) > 0 {
 			terminator, err := interceptortls.NewMITMTerminator(traffic.MITMCACert, traffic.MITMCACKey)
 			if err != nil {
 				return nil, fmt.Errorf("rules[%d].mitm: %w", idx, err)
 			}
-
 			mitmTerminators[idx] = terminator
 		}
-
 		if traffic != nil && len(traffic.Masking) > 0 {
 			ruleMasker, err := masking.Compile(traffic.Masking)
 			if err != nil {
 				return nil, fmt.Errorf("rules[%d].masking: %w", idx, err)
 			}
-
 			maskers[idx] = ruleMasker
 		}
 	}
 
-	cacheStore, err := newCacheStore(cfg.Cache)
+	cacheStore, err := cache.NewCache(cfg.Cache)
 	if err != nil {
 		return nil, fmt.Errorf("cache: %w", err)
 	}
 
+	policies, err := policy.Compile(cfg)
+	if err != nil {
+		_ = cacheStore.Close()
+		return nil, fmt.Errorf("compile policy: %w", err)
+	}
+
+	dp := &dataPlane{
+		cache: cacheStore,
+		audit: policies.Audit,
+	}
+	dp.tlsHandler = tls.NewHandler(v, maskers, mitmTerminators, cacheStore, relayPool)
+	dp.http1Handler = http1.NewHandler(v, maskers, cacheStore)
+	dp.http2Handler = http2.NewHandler(v, maskers, cacheStore)
+	dp.rawHandler = raw.NewHandler(v, maskers, relayPool)
+	for _, h := range []any{dp.tlsHandler, dp.http1Handler, dp.http2Handler, dp.rawHandler} {
+		if setter, ok := h.(interface{ SetPolicies(*policy.Set) }); ok {
+			setter.SetPolicies(policies)
+		}
+	}
+	return dp, nil
+}
+
+// NewInterceptor builds an interceptor and compiles the configured rules.
+func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, error) {
 	maxConns := max(1, cfg.Throughput.MaxConcurrentConnections)
 	relayPool := workerpool.New(ctx, maxConns*2)
+	dp, err := compileDataPlane(ctx, cfg, relayPool)
+	if err != nil {
+		return nil, err
+	}
 
 	i := &interceptor{
 		l:                        logger.UnwrapContext(ctx),
 		port:                     cfg.Port,
 		maxConcurrentConnections: maxConns,
 		connectionPool:           workerpool.New(ctx, maxConns),
-		cacheStore:               cacheStore,
+		relayPool:                relayPool,
+		cache:                    dp.cache,
+		tlsHandler:               dp.tlsHandler,
+		http1Handler:             dp.http1Handler,
+		http2Handler:             dp.http2Handler,
+		rawHandler:               dp.rawHandler,
+		audit:                    dp.audit,
 	}
-
-	i.tlsHandler = tls.NewHandler(v, maskers, mitmTerminators, cacheStore, relayPool)
-	i.httpHandler = http.NewHandler(v, maskers, cacheStore)
-	i.rawHandler = raw.NewHandler(v, maskers, relayPool)
-
 	return i, nil
 }
 
@@ -123,21 +160,74 @@ type interceptor struct {
 
 	// connectionPool bounds how many connections are handled at once.
 	connectionPool workerpool.Pool
+	relayPool      workerpool.Pool
 
-	// cacheStore is shared by the HTTP and TLS handlers for rules that
-	// configure cache_ttl and is closed once when the interceptor closes.
-	cacheStore *cache.Store
+	mu           sync.RWMutex
+	cache        cache.Cache
+	retiredCache []cache.Cache
 
-	tlsHandler  tlsProtocolHandler
-	httpHandler httpProtocolHandler
-	rawHandler  rawProtocolHandler
+	tlsHandler   tlsProtocolHandler
+	http1Handler httpProtocolHandler
+	http2Handler httpProtocolHandler
+	rawHandler   rawProtocolHandler
 
 	secretResolver *secretproviders.Resolver
+	audit          bool
 
 	// metrics records what the data path did through OpenTelemetry. It is nil
 	// when monitoring is disabled; every method on it is nil-safe, so call
 	// sites need no guards.
 	metrics *metricsotel.Recorder
+	closed  bool
+}
+
+func (i *interceptor) attachLocked(dp *dataPlane) {
+	if i.metrics != nil {
+		dp.tlsHandler.SetMetrics(i.metrics)
+		dp.http1Handler.SetMetrics(i.metrics)
+		dp.http2Handler.SetMetrics(i.metrics)
+		dp.rawHandler.SetMetrics(i.metrics)
+	}
+	if i.secretResolver != nil {
+		i.secretResolver.SetAudit(dp.audit)
+		dp.tlsHandler.SetSecretResolver(i.secretResolver)
+		dp.http1Handler.SetSecretResolver(i.secretResolver)
+		dp.http2Handler.SetSecretResolver(i.secretResolver)
+	}
+}
+
+// Reload atomically replaces the compiled data plane with cfg. Listener port,
+// concurrency limits, DNS proxy and secret provider configuration require a
+// process restart and are rejected or ignored here.
+func (i *interceptor) Reload(ctx context.Context, cfg *config.Config) error {
+	if i == nil {
+		return nil
+	}
+	if cfg.Port != i.port {
+		return fmt.Errorf("reload: port change %d -> %d requires restart", i.port, cfg.Port)
+	}
+	dp, err := compileDataPlane(ctx, cfg, i.relayPool)
+	if err != nil {
+		return err
+	}
+
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.closed {
+		_ = dp.cache.Close()
+		return fmt.Errorf("reload: interceptor is closed")
+	}
+	i.attachLocked(dp)
+	if i.cache != nil {
+		i.retiredCache = append(i.retiredCache, i.cache)
+	}
+	i.cache = dp.cache
+	i.tlsHandler = dp.tlsHandler
+	i.http1Handler = dp.http1Handler
+	i.http2Handler = dp.http2Handler
+	i.rawHandler = dp.rawHandler
+	i.audit = dp.audit
+	return nil
 }
 
 // SetMetrics attaches an OpenTelemetry recorder. Passing nil disables recording.
@@ -145,9 +235,12 @@ func (i *interceptor) SetMetrics(m *metricsotel.Recorder) {
 	if i == nil {
 		return
 	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	i.metrics = m
 	i.tlsHandler.SetMetrics(m)
-	i.httpHandler.SetMetrics(m)
+	i.http1Handler.SetMetrics(m)
+	i.http2Handler.SetMetrics(m)
 	i.rawHandler.SetMetrics(m)
 }
 
@@ -156,18 +249,41 @@ func (i *interceptor) SetSecretResolver(resolver *secretproviders.Resolver) {
 	if i == nil {
 		return
 	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if resolver != nil {
+		resolver.SetAudit(i.audit)
+	}
 	i.secretResolver = resolver
 	i.tlsHandler.SetSecretResolver(resolver)
-	i.httpHandler.SetSecretResolver(resolver)
+	i.http1Handler.SetSecretResolver(resolver)
+	i.http2Handler.SetSecretResolver(resolver)
 }
 
-// Close releases the resources held by the interceptor, currently the shared
-// cache backend. It is safe to call more than once.
+// Close releases the resources held by the interceptor, including caches kept
+// alive by hot reload generations. It is safe to call more than once.
 func (i *interceptor) Close() error {
 	if i == nil {
 		return nil
 	}
-	return i.cacheStore.Close()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.closed {
+		return nil
+	}
+	i.closed = true
+	var first error
+	for _, c := range append(i.retiredCache, i.cache) {
+		if c == nil {
+			continue
+		}
+		if err := c.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	i.retiredCache = nil
+	i.cache = nil
+	return first
 }
 
 // Run accepts connections until ctx is cancelled.
@@ -265,12 +381,18 @@ func (i *interceptor) handleConnection(
 
 	i.metrics.ProtocolDetected(protocol.String())
 
+	i.mu.RLock()
+	tlsHandler, http1Handler, http2Handler, rawHandler := i.tlsHandler, i.http1Handler, i.http2Handler, i.rawHandler
+	i.mu.RUnlock()
+
 	switch *protocol {
 	case protocols.TLS:
-		return i.tlsHandler.Handle(ctx, client, reader, destination, prefix)
-	case protocols.HTTP:
-		return i.httpHandler.Handle(ctx, client, reader, destination)
+		return tlsHandler.Handle(ctx, client, reader, destination, prefix)
+	case protocols.HTTP1:
+		return http1Handler.Handle(ctx, client, reader, destination)
+	case protocols.HTTP2:
+		return http2Handler.Handle(ctx, client, reader, destination)
 	default:
-		return i.rawHandler.Handle(ctx, client, reader, destination)
+		return rawHandler.Handle(ctx, client, reader, destination)
 	}
 }

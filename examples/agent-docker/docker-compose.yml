@@ -1,0 +1,237 @@
+# Real LangChain + LangGraph agent stack behind a transparent Lightrail sidecar.
+#
+# This stack runs the real Python SDKs an LLM agent would ship with:
+# langchain-openai's ChatOpenAI (the OpenAI Python SDK over httpx),
+# langchain-ollama's ChatOllama, an explicit LangGraph StateGraph agent,
+# and langchain-mcp-adapters talking real MCP Streamable HTTP to the official
+# Python MCP SDK server. The model and tool endpoints are deterministic mocks
+# speaking the same wire protocols:
+#
+#   api.openai.com  -> mock OpenAI-compatible HTTPS server (OpenAI SSE streaming)
+#                      TLS is MITM-inspected by Lightrail (mitm_hosts): the
+#                      agent's placeholder API key is replaced with the Vault
+#                      secret and the request body is schema validated before
+#                      egress.
+#   ollama          -> mock Ollama server (NDJSON streaming)
+#   mcp             -> real MCP Streamable HTTP tool server; JSON-RPC bodies
+#                      schema validated, PII masked, Vault-injected
+#                      Authorization header
+#   example.com     -> plain HTTP/HTTPS passthrough rule, Redis-cached 60s
+#   ollama /demo/*  -> self-checks for response schema + masking + cache,
+#                      per-tenant rate limit, gzip request/response decoding,
+#                      and incremental NDJSON stream masking
+#   blocked.example -> denied by DNS policy (403 destination_denied)
+#   169.254.169.254 -> rule exists, but metadata/SSRF destination guard denies
+#   anything else   -> denied (403 egress_denied)
+#
+# The agent has no proxy variables and no sidecar address. It has one trust
+# setting: SSL_CERT_FILE points at the demo CA, exactly as any SDK must when a
+# host is explicitly TLS-intercepted.
+#
+# Linux only (nftables for --install-redirect + SO_ORIGINAL_DST).
+#
+#   docker compose -f examples/agent-docker/docker-compose.yml up --build
+services:
+  # OpenAI-compatible mock chat-completions server over TLS. Its certificate
+  # is signed by the demo CA for api.openai.com and it requires a client
+  # certificate signed by that CA (mTLS); Lightrail re-encrypts to it with SNI
+  # api.openai.com, verifies the server cert and presents the client cert.
+  openai-mock:
+    image: python:3.12-slim
+    networks:
+      agent-net:
+        ipv4_address: 172.29.0.10
+    volumes:
+      - ./openai-mock/server.py:/server.py:ro
+      - ./certs/openai-mock.crt:/certs/server.crt:ro
+      - ./certs/openai-mock.key:/certs/server.key:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - ./certs/lightrail-client.crt:/certs/lightrail-client.crt:ro
+      - ./certs/lightrail-client.key:/certs/lightrail-client.key:ro
+    command: ["python", "/server.py"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import ssl, urllib.request
+          ctx = ssl.create_default_context(cafile="/certs/ca.crt")
+          ctx.check_hostname = False
+          ctx.load_cert_chain("/certs/lightrail-client.crt", "/certs/lightrail-client.key")
+          urllib.request.urlopen("https://127.0.0.1/", context=ctx, timeout=3).read()
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Deterministic mock Ollama server (NDJSON streaming).
+  ollama:
+    image: python:3.12-slim
+    networks:
+      agent-net:
+        ipv4_address: 172.29.0.11
+    volumes:
+      - ./ollama/server.py:/server.py:ro
+    command: ["python", "/server.py"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags')
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Real MCP tool server (official Python MCP SDK) speaking Streamable HTTP
+  # in stateless JSON-response mode: every MCP exchange is one POST /mcp.
+  mcp:
+    build:
+      context: ./mcp
+    image: langchain-mcp-demo:latest
+    networks:
+      agent-net:
+        ipv4_address: 172.29.0.12
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request
+          urllib.request.urlopen("http://127.0.0.1:3000/health", timeout=3).read()
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # HashiCorp Vault dev server (demo only) + one-shot seed of the API token.
+  vault:
+    image: hashicorp/vault:1.17
+    networks:
+      - agent-net
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_DEV_ROOT_TOKEN_ID: root
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    command: ["server", "-dev"]
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  vault-seed:
+    image: hashicorp/vault:1.17
+    networks:
+      - agent-net
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: root
+    entrypoint: ["vault", "kv", "put", "secret/lightrail/api-token", "value=demo-api-token-value"]
+
+  # Shared response cache for rules that set cache_ttl.
+  redis:
+    image: redis:7-alpine
+    networks:
+      - agent-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Transparent egress sidecar. Owns the shared network namespace.
+  lightrail:
+    build:
+      context: ../..
+      dockerfile: extra/Dockerfile
+    image: lightrail:langchain-demo
+    networks:
+      - agent-net
+    depends_on:
+      vault-seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # Destination binding resolves the Host/SNI through Lightrail's own
+    # resolver, so the demo maps api.openai.com here too (the agent's
+    # /etc/hosts entry alone is not visible inside the sidecar container).
+    extra_hosts:
+      - "api.openai.com:172.29.0.10"
+    # Prometheus /metrics is published on the host loopback only.
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./lightrail/config.yaml:/etc/lightrail/config.yaml:ro
+      - ./certs/ca.crt:/etc/lightrail/certs/ca.crt:ro
+      - ./certs/ca.key:/etc/lightrail/certs/ca.key:ro
+      - ./certs/lightrail-client.crt:/etc/lightrail/certs/lightrail-client.crt:ro
+      - ./certs/lightrail-client.key:/etc/lightrail/certs/lightrail-client.key:ro
+    environment:
+      VAULT_TOKEN: root
+    command: ["--config", "/etc/lightrail/config.yaml"]
+
+  # One-shot: installs the redirect rules in Lightrail's network namespace,
+  # then exits. The same Lightrail image in --install-redirect mode (nftables
+  # over netlink: no shell, no iptables package); root only for the install,
+  # while the sidecar keeps running as the image's nonroot user (65532).
+  redirect:
+    build:
+      context: ../..
+      dockerfile: extra/Dockerfile
+    image: lightrail:langchain-demo
+    user: "0:0"
+    network_mode: service:lightrail
+    depends_on:
+      - lightrail
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./lightrail/config.yaml:/etc/lightrail/config.yaml:ro
+    command: ["--install-redirect", "--config", "/etc/lightrail/config.yaml"]
+
+  # The LangChain/LangGraph agent: real SDKs, no proxy config.
+  agent:
+    build:
+      context: ./agent
+    image: langchain-agent-demo:latest
+    network_mode: service:lightrail
+    depends_on:
+      lightrail:
+        condition: service_started
+      redirect:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+      openai-mock:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+    environment:
+      # Trust the CA that signs the leaf certificates Lightrail mints for the
+      # MITM-intercepted api.openai.com. This is the only change the SDK sees.
+      SSL_CERT_FILE: /etc/lightrail/certs/ca.crt
+      OPENAI_BASE_URL: https://api.openai.com/v1
+      OLLAMA_URL: http://ollama:11434
+      MCP_URL: http://mcp:3000/mcp
+      # The policy-aware DNS proxy listens here in the shared netns; the agent
+      # self-check queries it directly (Docker's embedded DNS uses loopback
+      # 127.0.0.11, which the redirect leaves untouched).
+      DNS_PROXY_PORT: "1053"
+    volumes:
+      # Static name mappings for the shared netns (api.openai.com points at the
+      # mock so TLS SNI and Host are the real API hostname).
+      - ./agent/hosts:/etc/hosts:ro
+      - ./certs/ca.crt:/etc/lightrail/certs/ca.crt:ro
+
+networks:
+  agent-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24

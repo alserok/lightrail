@@ -1,5 +1,3 @@
-// Package handlers defines the per-protocol handlers used by the interceptor
-// after the connection protocol has been detected.
 package handlers
 
 import (

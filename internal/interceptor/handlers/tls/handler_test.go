@@ -18,21 +18,21 @@ import (
 	"math/big"
 	"net"
 	nethttp "net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/cache/inmem"
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/errors"
 	"github.com/alserok/lightrail/internal/interceptor/protocols"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
-	"github.com/alserok/lightrail/internal/masking"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/masking"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
 )
 
@@ -81,7 +81,7 @@ func newTestHandler(t *testing.T, rules []config.Rule, maskers map[int]*masking.
 	if err != nil {
 		t.Fatalf("NewValidator() error = %v", err)
 	}
-	return NewHandler(v, maskers, terminators, cache.NewStore(inmem.New()), workerpool.New(t.Context(), 4))
+	return NewHandler(v, maskers, terminators, inmem.New(), workerpool.New(t.Context(), 4))
 }
 
 func ruleWith(host string, configure func(*config.TrafficRule)) config.Rule {
@@ -401,3 +401,164 @@ func TestHandleTLSTMITMInspectsHTTPAndReencryptsUpstream(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+type mitmHTTP2UpstreamRequest struct {
+	protoMajor    int
+	authorization string
+	body          string
+}
+
+func TestHandleTLSTMITMHTTP2UpstreamNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		enableHTTP2       bool
+		wantUpstreamMajor int
+	}{
+		{name: "upstream http2", enableHTTP2: true, wantUpstreamMajor: 2},
+		{name: "upstream http1 fallback", enableHTTP2: false, wantUpstreamMajor: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			certPath, keyPath, pool := generateCA(t)
+			terminator, err := interceptortls.NewMITMTerminator(certPath, keyPath)
+			if err != nil {
+				t.Fatalf("NewMITMTerminator() error = %v", err)
+			}
+
+			received := make(chan mitmHTTP2UpstreamRequest, 1)
+			upstream := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+				body, _ := io.ReadAll(r.Body)
+				received <- mitmHTTP2UpstreamRequest{
+					protoMajor:    r.ProtoMajor,
+					authorization: r.Header.Get("Authorization"),
+					body:          string(body),
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"user":{"id":"user-1234"}}`)
+			}))
+			upstream.EnableHTTP2 = tc.enableHTTP2
+			upstream.StartTLS()
+			t.Cleanup(upstream.Close)
+
+			masker, err := masking.Compile([]config.MaskRule{{
+				Direction: config.MaskDirectionResponse,
+				JSONPaths: []string{"user.id"},
+			}})
+			if err != nil {
+				t.Fatalf("masking.Compile() error = %v", err)
+			}
+			rule := ruleWith("api.example.com", func(traffic *config.TrafficRule) {
+				traffic.MITMHosts = []string{"api.example.com"}
+				traffic.MITMCACert = certPath
+				traffic.MITMCACKey = keyPath
+				traffic.Masking = []config.MaskRule{{
+					Direction: config.MaskDirectionResponse,
+					JSONPaths: []string{"user.id"},
+				}}
+				traffic.Schema = map[string]any{
+					"type":     "object",
+					"required": []any{"repo"},
+					"properties": map[string]any{
+						"repo": map[string]any{"type": "string"},
+					},
+				}
+			})
+			h := newTestHandler(t, []config.Rule{rule}, map[int]*masking.RuleMasker{0: masker}, map[int]*interceptortls.MITMTerminator{0: terminator})
+			resolver, err := secretproviders.NewResolver([]config.SecretBinding{{
+				Name:     "token",
+				Endpoint: config.Endpoint{Value: "api.example.com", Type: strPtr("exact")},
+				Ref:      "aws-sm://token",
+				Inject:   config.SecretInject{Header: "Authorization", Prefix: "Bearer "},
+			}}, map[string]secretproviders.Provider{
+				"aws-sm": staticBackend{value: []byte("secret-value")},
+			})
+			if err != nil {
+				t.Fatalf("NewResolver() error = %v", err)
+			}
+			h.SetSecretResolver(resolver)
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("Listen() error = %v", err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+
+			handlerDone := make(chan error, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					handlerDone <- err
+					return
+				}
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				_, prefix, err := protocols.DetectProtocol(t.Context(), reader)
+				if err != nil {
+					handlerDone <- err
+					return
+				}
+				handlerDone <- h.Handle(t.Context(), conn, reader, upstream.Listener.Addr().String(), prefix)
+			}()
+
+			protocols := new(nethttp.Protocols)
+			protocols.SetHTTP2(true)
+			transport := &nethttp.Transport{
+				Protocols: protocols,
+				TLSClientConfig: &tls.Config{
+					RootCAs:    pool,
+					ServerName: "api.example.com",
+					NextProtos: []string{"h2"},
+				},
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+				},
+			}
+			t.Cleanup(transport.CloseIdleConnections)
+			client := &nethttp.Client{Transport: transport}
+
+			body := `{"repo":"acme"}`
+			resp, err := client.Post("https://api.example.com/v1", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("Post() error = %v", err)
+			}
+			responseBody, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("ReadAll() error = %v", err)
+			}
+			if resp.ProtoMajor != 2 {
+				t.Fatalf("client response protocol = %s, want HTTP/2", resp.Proto)
+			}
+			if resp.StatusCode != nethttp.StatusOK {
+				t.Fatalf("status = %d, body %q", resp.StatusCode, responseBody)
+			}
+			if !strings.Contains(string(responseBody), `"id":"****1234"`) {
+				t.Fatalf("response body = %q, want masked id", responseBody)
+			}
+
+			select {
+			case got := <-received:
+				if got.protoMajor != tc.wantUpstreamMajor {
+					t.Fatalf("upstream protocol major = %d, want %d", got.protoMajor, tc.wantUpstreamMajor)
+				}
+				if got.authorization != "Bearer secret-value" {
+					t.Fatalf("upstream Authorization = %q, want injected secret", got.authorization)
+				}
+				if got.body != body {
+					t.Fatalf("upstream body = %q, want %q", got.body, body)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream did not receive the MITM request")
+			}
+
+			client.CloseIdleConnections()
+			select {
+			case err := <-handlerDone:
+				if err != nil {
+					t.Fatalf("Handle() error = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Handle() did not finish")
+			}
+		})
+	}
+}

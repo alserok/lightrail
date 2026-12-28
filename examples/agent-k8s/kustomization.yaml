@@ -1,0 +1,44 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - vault.yaml
+  - redis.yaml
+  - ollama.yaml
+  - mcp.yaml
+  - openai-mock.yaml
+  - agent.yaml
+
+# Fixed names (no hash suffix) keep the Deployment volume references readable.
+# After changing the policy or certificates, restart the agent pod:
+#   kubectl rollout restart deployment/agent
+generatorOptions:
+  disableNameSuffixHash: true
+
+configMapGenerator:
+  - name: lightrail-config
+    files:
+      - config.yaml=lightrail/config.yaml
+  # The agent only trusts the CA certificate, never the CA private key.
+  - name: lightrail-ca
+    files:
+      - ca.crt=certs/ca.crt
+  # Client mTLS identity only (no CA private key) for readiness checks.
+  - name: lightrail-client
+    files:
+      - ca.crt=certs/ca.crt
+      - lightrail-client.crt=certs/lightrail-client.crt
+      - lightrail-client.key=certs/lightrail-client.key
+  - name: lightrail-certs
+    files:
+      - ca.crt=certs/ca.crt
+      - ca.key=certs/ca.key
+      - lightrail-client.crt=certs/lightrail-client.crt
+      - lightrail-client.key=certs/lightrail-client.key
+  - name: openai-mock-certs
+    files:
+      - server.crt=certs/openai-mock.crt
+      - server.key=certs/openai-mock.key
+      - ca.crt=certs/ca.crt
+      - lightrail-client.crt=certs/lightrail-client.crt
+      - lightrail-client.key=certs/lightrail-client.key

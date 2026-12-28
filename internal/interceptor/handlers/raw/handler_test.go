@@ -12,8 +12,8 @@ import (
 
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/errors"
-	"github.com/alserok/lightrail/internal/masking"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/masking"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
 )
 

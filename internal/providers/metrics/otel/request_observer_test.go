@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/alserok/lightrail/internal/errors"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )

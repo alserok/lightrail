@@ -1,4 +1,4 @@
-package tls
+﻿package tls
 
 import (
 	"bufio"
@@ -12,13 +12,14 @@ import (
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/errors"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
-	"github.com/alserok/lightrail/internal/interceptor/remote"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/http1"
+	"github.com/alserok/lightrail/internal/interceptor/handlers/http2"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
-	"github.com/alserok/lightrail/internal/masking"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/masking"
 	"github.com/alserok/lightrail/internal/utils/matchers"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
 )
 
@@ -29,7 +30,7 @@ func NewHandler(
 	v validator.Validator,
 	maskers map[int]*masking.RuleMasker,
 	mitmTerminators map[int]*interceptortls.MITMTerminator,
-	cacheStore *cache.Store,
+	cacheStore cache.Cache,
 	relayPool workerpool.Pool,
 ) *handler {
 	return &handler{
@@ -38,7 +39,16 @@ func NewHandler(
 		mitmTerminators: mitmTerminators,
 		cacheStore:      cacheStore,
 		relayPool:       relayPool,
+		http2Handler:    http2.NewHandler(v, maskers, cacheStore),
 	}
+}
+
+// http2Handler serves connections that negotiate HTTP/2 via TLS ALPN after
+// MITM termination, sharing the same policy configuration as the TLS handler.
+type http2Handler interface {
+	ServeTLS(ctx context.Context, conn *tls.Conn, destination, host string, match *validator.SelectedRule) error
+	SetSecretResolver(*secretproviders.Resolver)
+	SetMetrics(*metricsotel.Recorder)
 }
 
 type handler struct {
@@ -49,7 +59,7 @@ type handler struct {
 	// cacheStore holds upstream responses for rules that configure cache_ttl.
 	// It is shared by every rule; the configured backend decides whether the
 	// data is process-local, on disk, or shared across instances.
-	cacheStore *cache.Store
+	cacheStore cache.Cache
 
 	// mitmTerminators maps a rule index to its TLS MITM terminator, when the
 	// rule configures mitm_hosts with a CA certificate/key. The map is
@@ -64,22 +74,41 @@ type handler struct {
 	// relayPool runs the two copy directions of passthrough connections.
 	relayPool workerpool.Pool
 
+	// http2Handler serves HTTP/2 connections negotiated through TLS ALPN
+	// after MITM termination.
+	http2Handler http2Handler
+
 	// metrics records what the data path did through OpenTelemetry. It is nil
 	// when monitoring is disabled; every method on it is nil-safe, so call
 	// sites need no guards.
 	metrics *metricsotel.Recorder
+
+	policies *policy.Set
+}
+
+func (h *handler) SetPolicies(p *policy.Set) {
+	h.policies = p
+	if setter, ok := h.http2Handler.(interface{ SetPolicies(*policy.Set) }); ok {
+		setter.SetPolicies(p)
+	}
 }
 
 func (h *handler) SetSecretResolver(resolver *secretproviders.Resolver) {
 	h.secretResolver = resolver
+	if h.http2Handler != nil {
+		h.http2Handler.SetSecretResolver(resolver)
+	}
 }
 
 func (h *handler) SetMetrics(metrics *metricsotel.Recorder) {
 	h.metrics = metrics
+	if h.http2Handler != nil {
+		h.http2Handler.SetMetrics(metrics)
+	}
 }
 
 func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string, p ...[]byte) error {
-	host, port := remote.SplitDestination(destination)
+	host, port := destination.SplitDestination(destination)
 
 	var prefix []byte
 	if len(p) > 0 {
@@ -91,11 +120,20 @@ func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Rea
 	}
 
 	match, err := h.validator.Match(ctx, validator.Request{
-		Host: host,
-		Port: port,
-		TLS:  true,
+		Host:        host,
+		Port:        port,
+		TLS:         true,
+		IgnoreMatch: true,
 	})
 	if err != nil {
+		observer := metricsotel.NewRequestObserver(h.metrics, host, "")
+		observer.Fail(err)
+		observer.Done()
+		return err
+	}
+
+	rp := h.policies.For(match.Index)
+	if err := policy.CheckDestination(ctx, rp.Guard, match.Traffic, host, destination); err != nil {
 		observer := metricsotel.NewRequestObserver(h.metrics, host, "")
 		observer.Fail(err)
 		observer.Done()
@@ -108,6 +146,12 @@ func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Rea
 	// the connection is not counted as a passthrough.
 	if len(match.Traffic.MITMHosts) > 0 && h.isMITMHost(match, host) {
 		return h.handleTLSTMITM(ctx, client, destination, host, match, prefix)
+	}
+	if match.Match != nil || match.HasResponseSchema || match.Traffic.MCPPolicy != nil || match.Traffic.RateLimit != nil {
+		observer := metricsotel.NewRequestObserver(h.metrics, host, "")
+		observer.Fail(errors.ErrTLSNotIntercepted)
+		observer.Done()
+		return fmt.Errorf("%w for host %q: rule requires HTTP inspection", errors.ErrTLSNotIntercepted, host)
 	}
 
 	observer := metricsotel.NewRequestObserver(h.metrics, host, "")
@@ -179,10 +223,11 @@ func (h *handler) handleTLSTMITM(
 	}
 
 	// The ClientHello was already peeked by bufio. Prepend those bytes so the
-	// TLS handshake can consume them from the underlying connection. Only
-	// HTTP/1.1 is advertised: request inspection operates on HTTP/1.x.
+	// TLS handshake can consume them from the underlying connection. Offer h2
+	// and HTTP/1.1 so clients that support HTTP/2 negotiate it while HTTP/1.1
+	// clients keep the existing raw HTTP path.
 	tlsConn := tls.Server(interceptortls.NewPeekedConn(client, prefix), &tls.Config{
-		NextProtos: []string{"http/1.1"},
+		NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return cert, nil
 		},
@@ -192,13 +237,20 @@ func (h *handler) handleTLSTMITM(
 	}
 	defer tlsConn.Close()
 
+	if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
+		if h.http2Handler == nil {
+			return fmt.Errorf("no HTTP/2 handler configured for MITM rule %d", match.Index)
+		}
+		return h.http2Handler.ServeTLS(ctx, tlsConn, destination, host, match)
+	}
+
 	tlsReader := bufio.NewReaderSize(tlsConn, common.ReadBufSize)
 	req, err := http.ReadRequest(tlsReader)
 	if err != nil {
 		observer := metricsotel.NewRequestObserver(h.metrics, host, "")
 		observer.Fail(errors.ErrMalformedRequest)
 		observer.Done()
-		common.WriteJSONError(tlsConn, http.StatusBadRequest, "invalid_request", "malformed HTTP request")
+		errors.WriteHTTP1JSONError(tlsConn, http.StatusBadRequest, "invalid_request", "malformed HTTP request")
 		return fmt.Errorf("read HTTP request over TLS: %w", err)
 	}
 	defer req.Body.Close()
@@ -206,29 +258,53 @@ func (h *handler) handleTLSTMITM(
 	observer := metricsotel.NewRequestObserver(h.metrics, host, req.Method)
 	defer observer.Done()
 
-	mitmHost, _ := remote.SplitDestination(req.Host)
+	mitmHost, _ := destination.SplitDestination(req.Host)
 	if mitmHost == "" {
 		mitmHost = host
 	}
 
-	prep, err := common.PrepareRequest(ctx, tlsConn, req, match, observer)
+	// Re-run matching now that the decrypted method, path, headers and query
+	// are visible, so path-scoped rules apply to intercepted HTTPS too.
+	match, err = h.validator.Match(ctx, validator.Request{
+		Host:    mitmHost,
+		Port:    "",
+		Method:  req.Method,
+		Path:    req.URL.Path,
+		Headers: req.Header,
+		Query:   req.URL.Query(),
+	})
+	if err != nil {
+		observer.Fail(err)
+		errors.WriteHTTP1JSONError(tlsConn, http.StatusForbidden, "egress_denied", "egress is not allowed for this endpoint")
+		return err
+	}
+
+	rr := http1.NewResponseWriter(tlsConn)
+
+	b, err := common.PrepareRequest(ctx, req, match, observer, rr)
 	if err != nil {
 		return err
 	}
 
+	rp := h.policies.For(match.Index)
 	return common.ForwardHTTP(ctx, common.ForwardRequest{
-		Client:          tlsConn,
-		Request:         req,
-		Body:            prep.Body,
-		Host:            mitmHost,
-		Destination:     destination,
-		Match:           match,
-		TLSUpstream:     true,
-		Masker:          h.maskers[match.Index],
-		Observer:        observer,
-		Resolver:        h.secretResolver,
-		SchemaValidator: h.validator,
-		CacheStore:      h.cacheStore,
-		Metrics:         h.metrics,
-	})
+		Client:             tlsConn,
+		Request:            req,
+		Body:               b,
+		Host:               mitmHost,
+		Destination:        destination,
+		Match:              match,
+		TLSUpstream:        true,
+		Masker:             h.maskers[match.Index],
+		Observer:           observer,
+		Resolver:           h.secretResolver,
+		SchemaValidator:    h.validator,
+		CacheStore:         h.cacheStore,
+		Metrics:            h.metrics,
+		DestinationGuard:   rp.Guard,
+		UpstreamTLS:        rp.UpstreamTLS,
+		RateLimiter:        rp.RateLimiter,
+		RateIdentityHeader: rp.RateIdentityHeader,
+		Audit:              policy.AuditEnabled(h.policies),
+	}, rr)
 }

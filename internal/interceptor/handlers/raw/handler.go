@@ -1,4 +1,4 @@
-package raw
+﻿package raw
 
 import (
 	"bufio"
@@ -8,10 +8,10 @@ import (
 
 	"github.com/alserok/lightrail/internal/errors"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
-	"github.com/alserok/lightrail/internal/interceptor/remote"
-	"github.com/alserok/lightrail/internal/masking"
+	"github.com/alserok/lightrail/internal/interceptor/policies"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/masking"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"github.com/alserok/lightrail/internal/utils/workerpool"
 )
 
@@ -45,14 +45,18 @@ type handler struct {
 	// when monitoring is disabled; every method on it is nil-safe, so call
 	// sites need no guards.
 	metrics *metricsotel.Recorder
+
+	policies *policies.Set
 }
+
+func (h *handler) SetPolicies(p *policies.Set) { h.policies = p }
 
 func (h *handler) SetMetrics(metrics *metricsotel.Recorder) {
 	h.metrics = metrics
 }
 
 func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string, _ ...[]byte) error {
-	host, port := remote.SplitDestination(destination)
+	host, port := destination.SplitDestination(destination)
 
 	observer := metricsotel.NewRequestObserver(h.metrics, host, "")
 	defer observer.Done()
@@ -63,7 +67,13 @@ func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Rea
 		return err
 	}
 
-	if match.HasSchema {
+	rp := h.policies.For(match.Index)
+	if err = policies.CheckDestination(ctx, rp.Guard, match.Traffic, host, destination); err != nil {
+		observer.Fail(err)
+		return err
+	}
+
+	if match.HasSchema || match.HasResponseSchema || match.Traffic.MCPPolicy != nil || match.Traffic.RateLimit != nil {
 		observer.Fail(errors.ErrUnsupportedProtocol)
 		return fmt.Errorf("%w for host %q: egress is not HTTP", errors.ErrUnsupportedProtocol, host)
 	}

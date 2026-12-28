@@ -128,11 +128,11 @@ func TestNewInterceptorWiresHandlersAndCompilesMasking(t *testing.T) {
 		},
 	}}
 	i := newTestInterceptor(t, cfg)
-	if i.tlsHandler == nil || i.httpHandler == nil || i.rawHandler == nil {
+	if i.tlsHandler == nil || i.http1Handler == nil || i.http2Handler == nil || i.rawHandler == nil {
 		t.Fatal("NewInterceptor() left a protocol handler unset")
 	}
 
-	resp, body := sendToHTTPHandler(t, i.httpHandler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	resp, body := sendToHTTPHandler(t, i.http1Handler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
 	if resp.StatusCode != http.StatusOK || body != "ok" {
 		t.Fatalf("response = %d %q, want 200 ok", resp.StatusCode, body)
 	}
@@ -220,7 +220,7 @@ func TestInterceptorSetSecretResolverReachesHTTPHandler(t *testing.T) {
 	}
 	i.SetSecretResolver(resolver)
 
-	resp, body := sendToHTTPHandler(t, i.httpHandler, listener.Addr().String(), "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	resp, body := sendToHTTPHandler(t, i.http1Handler, listener.Addr().String(), "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
 	if resp.StatusCode != http.StatusOK || body != "ok" {
 		t.Fatalf("response = %d %q, want 200 ok", resp.StatusCode, body)
 	}
@@ -248,26 +248,6 @@ func TestNilInterceptorSettersAreSafe(t *testing.T) {
 	i.SetSecretResolver(nil)
 	if err := i.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
-	}
-}
-
-func TestNewCacheStore(t *testing.T) {
-	store, err := newCacheStore(config.CacheConfig{})
-	if err != nil || store == nil {
-		t.Fatalf("newCacheStore(default) = %v, %v", store, err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
-
-	if _, err := newCacheStore(config.CacheConfig{Backend: "redis"}); err == nil {
-		t.Fatal("newCacheStore(redis without settings) error = nil")
-	}
-	if _, err := newCacheStore(config.CacheConfig{Backend: "pebble"}); err == nil {
-		t.Fatal("newCacheStore(pebble without settings) error = nil")
-	}
-	if _, err := newCacheStore(config.CacheConfig{Backend: "bogus"}); err == nil {
-		t.Fatal("newCacheStore(bogus) error = nil")
 	}
 }
 
@@ -403,7 +383,7 @@ func TestMetricsAllowedAndDeniedRequests(t *testing.T) {
 	i := newTestInterceptor(t, cfg)
 	gather := withMetrics(t, i)
 
-	resp, body := sendToHTTPHandler(t, i.httpHandler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	resp, body := sendToHTTPHandler(t, i.http1Handler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
 	if resp.StatusCode != http.StatusOK || body != "ok" {
 		t.Fatalf("allowed response = %d %q", resp.StatusCode, body)
 	}
@@ -417,7 +397,7 @@ func TestMetricsAllowedAndDeniedRequests(t *testing.T) {
 		t.Errorf("total requests = %d, want 1 (one observer per request)", got)
 	}
 
-	resp, body = sendToHTTPHandler(t, i.httpHandler, upstream, "GET / HTTP/1.1\r\nHost: denied.example\r\n\r\n")
+	resp, body = sendToHTTPHandler(t, i.http1Handler, upstream, "GET / HTTP/1.1\r\nHost: denied.example\r\n\r\n")
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "egress_denied") {
 		t.Fatalf("denied response = %d %q", resp.StatusCode, body)
 	}
@@ -457,7 +437,7 @@ func TestMetricsSchemaFailure(t *testing.T) {
 	gather := withMetrics(t, i)
 
 	raw := "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 11\r\n\r\n{\"repo\":42}"
-	resp, body := sendToHTTPHandler(t, i.httpHandler, upstream, raw)
+	resp, body := sendToHTTPHandler(t, i.http1Handler, upstream, raw)
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "schema_validation_failed") {
 		t.Fatalf("response = %d %q, want 403 schema failure", resp.StatusCode, body)
 	}
@@ -469,5 +449,181 @@ func TestMetricsSchemaFailure(t *testing.T) {
 	}
 	if got := metricSum(t, rm, "lightrail.requests", nil); got != 1 {
 		t.Errorf("total requests = %d, want 1 (one observer per request)", got)
+	}
+}
+
+func TestMetricsH2CRequestAndSecretResolverWiring(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
+	}
+	t.Cleanup(func() { _ = upstream.Close() })
+
+	auth := make(chan string, 1)
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		auth <- req.Header.Get("Authorization")
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	}()
+
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{unvalidatedRule("api.example.com")}
+	i := newTestInterceptor(t, cfg)
+	gather := withMetrics(t, i)
+
+	resolver, err := secretproviders.NewResolver([]config.SecretBinding{{
+		Name:     "token",
+		Endpoint: config.Endpoint{Value: "api.example.com"},
+		Ref:      "aws-sm://token",
+		Inject:   config.SecretInject{Header: "Authorization", Prefix: "Bearer "},
+	}}, map[string]secretproviders.Provider{
+		"aws-sm": staticBackend{value: []byte("secret-value")},
+	})
+	if err != nil {
+		t.Fatalf("NewResolver() error = %v", err)
+	}
+	i.SetSecretResolver(resolver)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen() error = %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		done <- i.http2Handler.Handle(t.Context(), conn, bufio.NewReader(conn), upstream.Addr().String())
+	}()
+
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{
+		Protocols: protocols,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+
+	resp, err := client.Get("http://api.example.com/v1")
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 || string(body) != "ok" {
+		t.Fatalf("response = %d %s %q, want 200 HTTP/2 ok", resp.StatusCode, resp.Proto, body)
+	}
+
+	select {
+	case got := <-auth:
+		if got != "Bearer secret-value" {
+			t.Fatalf("Authorization = %q, want injected secret", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive request")
+	}
+
+	rm := awaitRequests(t, gather, 1)
+	if got := metricSum(t, rm, "lightrail.requests", map[string]string{
+		"host": "api.example.com", "method": "GET", "result": metricsotel.ResultAllowed,
+	}); got != 1 {
+		t.Errorf("allowed requests = %d, want 1", got)
+	}
+
+	client.CloseIdleConnections()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Handle() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle() did not finish")
+	}
+}
+
+func TestReloadSwapsDataPlaneAndRejectsInvalidOrPortChanges(t *testing.T) {
+	const response = "HTTP/1.1 200 OK\r\nX-Api-Key: sk-live-abcdef123456\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+	upstream := startUpstream(t, response)
+
+	baseCfg := func() *config.Config {
+		cfg := config.Default()
+		cfg.Rules = []config.Rule{{
+			Endpoint: config.Endpoint{Value: "api.example.com"},
+			Rule: &config.TrafficRule{
+				MaxRequestBytes:  1024,
+				MaxResponseBytes: 1024,
+				UpstreamTimeout:  config.Duration(5 * time.Second),
+				Masking:          []config.MaskRule{{Headers: []string{"X-Api-Key"}}},
+			},
+		}}
+		return cfg
+	}
+	cfg := baseCfg()
+	i := newTestInterceptor(t, cfg)
+	before := i.http1Handler
+
+	// A masking-free policy becomes visible immediately after Reload.
+	next := baseCfg()
+	next.Rules[0].Rule.Masking = nil
+	if err := i.Reload(t.Context(), next); err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+	if i.http1Handler == before {
+		t.Fatal("Reload() did not swap the compiled handler")
+	}
+	resp, body := sendToHTTPHandler(t, i.http1Handler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK || body != "ok" {
+		t.Fatalf("response = %d %q, want 200 ok", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("X-Api-Key"); got != "sk-live-abcdef123456" {
+		t.Fatalf("X-Api-Key = %q, want unmasked after reload", got)
+	}
+
+	// Invalid candidates are rejected and leave the previous generation intact.
+	active := i.http1Handler
+	invalid := baseCfg()
+	invalid.Rules[0].Rule.Masking = []config.MaskRule{{Patterns: []string{"("}}}
+	if err := i.Reload(t.Context(), invalid); err == nil || !strings.Contains(err.Error(), "masking") {
+		t.Fatalf("Reload(invalid) error = %v, want masking error", err)
+	}
+	if i.http1Handler != active {
+		t.Fatal("Reload(invalid) swapped the active handler")
+	}
+	if resp, _ := sendToHTTPHandler(t, i.http1Handler, upstream, "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status after rejected reload = %d, want 200", resp.StatusCode)
+	}
+
+	// Listener port changes require a restart.
+	portCfg := baseCfg()
+	portCfg.Port = cfg.Port + 1
+	if err := i.Reload(t.Context(), portCfg); err == nil || !strings.Contains(err.Error(), "port") {
+		t.Fatalf("Reload(port change) error = %v, want port error", err)
+	}
+
+	// Reload after Close is rejected.
+	if err := i.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if err := i.Reload(t.Context(), baseCfg()); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("Reload(closed) error = %v, want closed error", err)
 	}
 }
