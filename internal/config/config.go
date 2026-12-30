@@ -5,7 +5,10 @@ package config
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -19,7 +22,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/alserok/lightrail/internal/schema"
+	"github.com/alserok/lightrail/internal/logger"
+	"github.com/alserok/lightrail/internal/utils/schema"
 	"gopkg.in/yaml.v3"
 )
 
@@ -38,6 +42,12 @@ const (
 	defaultMark                     = 1337
 	defaultServiceName              = "lightrail"
 	defaultMetricsPath              = "/metrics"
+	defaultConfigPath               = "/etc/lightrail/config.yaml"
+)
+
+var (
+	configPathFlag      = flag.String("config", defaultConfigPath, "path to the configuration file")
+	installRedirectFlag = flag.Bool("install-redirect", false, "install the transparent netfilter redirect rules in the current network namespace and exit (Linux, requires root/CAP_NET_ADMIN)")
 )
 
 var defaultMetricsInterval = 15 * time.Second
@@ -50,6 +60,8 @@ var (
 
 // Config is the root Lightrail configuration document.
 type Config struct {
+	ConfigPath      string            `yaml:"config_path,omitempty"`
+	InstallRedirect bool              `yaml:"install_redirect,omitempty"`
 	Port            int               `yaml:"port"`
 	LogLevel        string            `yaml:"log_level"`
 	Throughput      Throughput        `yaml:"throughput"`
@@ -58,6 +70,8 @@ type Config struct {
 	Tracing         *TracingProvider  `yaml:"tracing"`
 	Cache           CacheConfig       `yaml:"cache"`
 	Metrics         *MetricsConfig    `yaml:"metrics"`
+	DNS             *DNSConfig        `yaml:"dns,omitempty"`
+	Audit           *AuditConfig      `yaml:"audit,omitempty"`
 }
 
 // MetricsConfig configures OpenTelemetry metric export. It is disabled when
@@ -137,8 +151,9 @@ type Throughput struct {
 
 // Rule binds an endpoint match to traffic, secret, and tracing behavior.
 type Rule struct {
-	Endpoint Endpoint     `yaml:"endpoint"`
-	Rule     *TrafficRule `yaml:"rule"`
+	Endpoint Endpoint      `yaml:"endpoint"`
+	Match    *RequestMatch `yaml:"match,omitempty"`
+	Rule     *TrafficRule  `yaml:"rule"`
 }
 
 // Endpoint selects the egress requests a rule applies to.
@@ -172,18 +187,23 @@ const (
 
 // TrafficRule configures transparent interception and request limits.
 type TrafficRule struct {
-	RedirectPort     int        `yaml:"redirect_port"`
-	Mark             int        `yaml:"mark"`
-	MITMHosts        []string   `yaml:"mitm_hosts,omitempty"`
-	MITMCACert       string     `yaml:"mitm_ca_cert,omitempty"`
-	MITMCACKey       string     `yaml:"mitm_ca_key,omitempty"`
-	ExcludeCIDRs     []string   `yaml:"exclude_cidrs,omitempty"`
-	UpstreamTimeout  Duration   `yaml:"upstream_timeout"`
-	MaxRequestBytes  int64      `yaml:"max_request_bytes"`
-	MaxResponseBytes int64      `yaml:"max_response_bytes"`
-	CacheTTL         Duration   `yaml:"cache_ttl,omitempty"`
-	Masking          []MaskRule `yaml:"masking,omitempty"`
-	Schema           any        `yaml:"schema"`
+	RedirectPort      int                `yaml:"redirect_port"`
+	Mark              int                `yaml:"mark"`
+	MITMHosts         []string           `yaml:"mitm_hosts,omitempty"`
+	MITMCACert        string             `yaml:"mitm_ca_cert,omitempty"`
+	MITMCACKey        string             `yaml:"mitm_ca_key,omitempty"`
+	ExcludeCIDRs      []string           `yaml:"exclude_cidrs,omitempty"`
+	UpstreamTimeout   Duration           `yaml:"upstream_timeout"`
+	MaxRequestBytes   int64              `yaml:"max_request_bytes"`
+	MaxResponseBytes  int64              `yaml:"max_response_bytes"`
+	CacheTTL          Duration           `yaml:"cache_ttl,omitempty"`
+	Masking           []MaskRule         `yaml:"masking,omitempty"`
+	Schema            any                `yaml:"schema"`
+	ResponseSchema    any                `yaml:"response_schema,omitempty"`
+	DestinationPolicy *DestinationPolicy `yaml:"destination_policy,omitempty"`
+	UpstreamTLS       *UpstreamTLS       `yaml:"upstream_tls,omitempty"`
+	MCPPolicy         *MCPPolicy         `yaml:"mcp_policy,omitempty"`
+	RateLimit         *RateLimit         `yaml:"rate_limit,omitempty"`
 }
 
 // MaskRule configures sensitive data masking on HTTP requests and/or responses
@@ -269,11 +289,14 @@ type FileProvider struct {
 
 // SecretBinding maps a secret reference to one injection target.
 type SecretBinding struct {
-	Name     string       `yaml:"name"`
-	Endpoint Endpoint     `yaml:"endpoint"`
-	Ref      string       `yaml:"ref"`
-	Inject   SecretInject `yaml:"inject"`
-	TTL      Duration     `yaml:"ttl,omitempty"`
+	Name          string        `yaml:"name"`
+	Endpoint      Endpoint      `yaml:"endpoint"`
+	Match         *RequestMatch `yaml:"match,omitempty"`
+	Ref           string        `yaml:"ref"`
+	Inject        SecretInject  `yaml:"inject"`
+	TTL           Duration      `yaml:"ttl,omitempty"`
+	RefreshBefore Duration      `yaml:"refresh_before,omitempty"`
+	StaleTTL      Duration      `yaml:"stale_ttl,omitempty"`
 }
 
 // SecretInject selects exactly one place where a resolved secret is written.
@@ -335,12 +358,18 @@ func Default() *Config {
 	}
 }
 
-// MustLoad loads configuration from path and panics on error.
-func MustLoad(path string) *Config {
-	cfg, err := Load(path)
+// MustLoad parses flags, loads configuration from the config flag and panics
+// on error. Flag values overwrite values parsed from the configuration file.
+func MustLoad() *Config {
+	flag.Parse()
+
+	cfg, err := Load(*configPathFlag)
 	if err != nil {
 		panic(err)
 	}
+
+	cfg.ConfigPath = *configPathFlag
+	cfg.InstallRedirect = *installRedirectFlag
 	return cfg
 }
 
@@ -436,8 +465,80 @@ func (c *Config) normalize() {
 		if rule.Rule.MaxResponseBytes == 0 {
 			rule.Rule.MaxResponseBytes = defaultMaxResponseBytes
 		}
+		// Parsed configurations are fail-closed: destination binding and
+		// upstream certificate verification are on unless explicitly disabled.
+		if rule.Rule.DestinationPolicy == nil {
+			rule.Rule.DestinationPolicy = &DestinationPolicy{}
+		}
+		if rule.Rule.UpstreamTLS == nil {
+			rule.Rule.UpstreamTLS = &UpstreamTLS{}
+		}
+		if rule.Rule.RateLimit != nil && rule.Rule.RateLimit.Burst == 0 {
+			burst := int(math.Ceil(rule.Rule.RateLimit.RequestsPerSecond))
+			if burst < 1 {
+				burst = 1
+			}
+			rule.Rule.RateLimit.Burst = burst
+		}
 		for j := range rule.Rule.Masking {
 			rule.Rule.Masking[j].normalize()
+		}
+	}
+}
+
+func (c *Config) Watch(ctx context.Context, path string, current *Config, apply ...func(*Config) error) {
+	l := logger.UnwrapContext(ctx)
+
+	fileHash := func(path string) string {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+
+		sum := sha256.Sum256(data)
+
+		return string(sum[:])
+	}
+
+	hash := fileHash(path)
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			nextHash := fileHash(path)
+			if nextHash == "" || nextHash == hash {
+				continue
+			}
+
+			cfg, err := Load(path)
+			if err != nil {
+				l.Error("config reload rejected", "path", path, "error", err)
+				hash = nextHash
+				continue
+			}
+
+			if cfg.Port != current.Port || cfg.Throughput.MaxConcurrentConnections != current.Throughput.MaxConcurrentConnections {
+				l.Error("config reload requires restart for listener/throughput changes", "path", path)
+				hash = nextHash
+				continue
+			}
+
+			if len(apply) > 0 && apply[0] != nil {
+				if err := apply[0](cfg); err != nil {
+					l.Error("config reload rejected", "path", path, "error", err)
+					hash = nextHash
+					continue
+				}
+			}
+			current = cfg
+			hash = nextHash
+
+			l.Info("configuration hot-reloaded", "path", path)
 		}
 	}
 }
@@ -511,6 +612,7 @@ func (c *Config) Validate() error {
 	if c.Metrics != nil {
 		c.Metrics.validate(v, "metrics", c.Port)
 	}
+	c.DNS.validate(v, "dns", c.Port)
 
 	if len(v.Problems) > 0 {
 		return v
@@ -521,6 +623,7 @@ func (c *Config) Validate() error {
 func (r Rule) validate(v *ValidationError, index, listenerPort int) {
 	prefix := fmt.Sprintf("rules[%d]", index)
 	r.Endpoint.validate(v, prefix+".endpoint")
+	r.Match.validate(v, prefix+".match")
 
 	// TrafficRule validation (may be nil if no rule-level traffic config)
 	if r.Rule != nil {
@@ -529,6 +632,11 @@ func (r Rule) validate(v *ValidationError, index, listenerPort int) {
 		if tr.Schema != nil {
 			if _, err := schema.Compile(tr.Schema); err != nil {
 				v.add("%s.rule.schema: %v", prefix, err)
+			}
+		}
+		if tr.ResponseSchema != nil {
+			if _, err := schema.Compile(tr.ResponseSchema); err != nil {
+				v.add("%s.rule.response_schema: %v", prefix, err)
 			}
 		}
 	}
@@ -608,6 +716,10 @@ func (r TrafficRule) validate(v *ValidationError, prefix string, listenerPort in
 	for i := range r.Masking {
 		r.Masking[i].validate(v, fmt.Sprintf("%s.masking[%d]", prefix, i))
 	}
+	r.DestinationPolicy.validate(v, prefix+".destination_policy")
+	r.UpstreamTLS.validate(v, prefix+".upstream_tls")
+	r.MCPPolicy.validate(v, prefix+".mcp_policy")
+	r.RateLimit.validate(v, prefix+".rate_limit")
 }
 
 func (m MaskRule) validate(v *ValidationError, prefix string) {
@@ -777,6 +889,7 @@ func (r SecretsProvider) validate(v *ValidationError, prefix string) {
 			v.add("%s.name is required", bindingPrefix)
 		}
 		b.Endpoint.validate(v, bindingPrefix+".endpoint")
+		b.Match.validate(v, bindingPrefix+".match")
 		if _, ok := seen[b.Name]; ok && b.Name != "" {
 			v.add("%s.name %q is duplicated", bindingPrefix, b.Name)
 		}
@@ -818,6 +931,15 @@ func (r SecretsProvider) validate(v *ValidationError, prefix string) {
 		}
 		if b.TTL < 0 {
 			v.add("%s.ttl must be >= 0", bindingPrefix)
+		}
+		if b.RefreshBefore < 0 {
+			v.add("%s.refresh_before must be >= 0", bindingPrefix)
+		}
+		if b.StaleTTL < 0 {
+			v.add("%s.stale_ttl must be >= 0", bindingPrefix)
+		}
+		if b.TTL > 0 && b.RefreshBefore >= b.TTL {
+			v.add("%s.refresh_before must be less than ttl", bindingPrefix)
 		}
 	}
 }

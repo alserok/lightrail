@@ -160,6 +160,11 @@ func (r *Registry) Close() error {
 		return nil
 	}
 	var errs []error
+	if r.resolver != nil {
+		if err := r.resolver.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for i := len(r.backends) - 1; i >= 0; i-- {
 		backend := r.backends[i]
 		if closer, ok := backend.(Closer); ok {

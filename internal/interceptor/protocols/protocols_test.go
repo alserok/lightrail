@@ -76,7 +76,7 @@ func TestDetectProtocolHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DetectProtocol() error = %v", err)
 	}
-	if *proto != HTTP {
+	if *proto != HTTP1 {
 		t.Fatalf("DetectProtocol() = %v; want HTTP", *proto)
 	}
 	if string(prefix) != request[:8] {
@@ -158,5 +158,41 @@ func TestIsHTTP(t *testing.T) {
 		if isHTTP([]byte(prefix)) {
 			t.Errorf("isHTTP(%q) = true", prefix)
 		}
+	}
+}
+
+func TestDetectProtocolH2C(t *testing.T) {
+	preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	reader := bufio.NewReaderSize(strings.NewReader(preface+"frames"), testBufSize)
+
+	proto, prefix, err := DetectProtocol(context.Background(), reader)
+	if err != nil {
+		t.Fatalf("DetectProtocol() error = %v", err)
+	}
+	if *proto != HTTP2 {
+		t.Fatalf("DetectProtocol() = %v; want H2C", proto)
+	}
+	if string(prefix) != preface {
+		t.Fatalf("prefix = %q; want the full HTTP/2 client preface", prefix)
+	}
+	if proto.String() != "http2" {
+		t.Fatalf("H2C.String() = %q; want http2", proto.String())
+	}
+}
+
+func TestDetectProtocolRejectsInvalidH2CPreface(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "truncated preface", raw: "PRI * HTTP/2.0\r\n"},
+		{name: "wrong method line", raw: "PRI * HTTP/1.1\r\n\r\nGET / "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := bufio.NewReaderSize(strings.NewReader(tc.raw), testBufSize)
+			if _, _, err := DetectProtocol(context.Background(), reader); err == nil {
+				t.Fatalf("DetectProtocol() error = nil; want rejection for %q", tc.raw)
+			}
+		})
 	}
 }

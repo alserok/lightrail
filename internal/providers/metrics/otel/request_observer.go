@@ -5,8 +5,14 @@ import (
 	"time"
 
 	"github.com/alserok/lightrail/internal/errors"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 )
+
+type RequestObserver interface {
+	Done()
+	Fail(err error)
+	Succeed(result string)
+}
 
 func NewRequestObserver(m *Recorder, host, method string) *requestObserver {
 	return &requestObserver{m: m, host: host, method: method, start: time.Now()}
@@ -66,11 +72,25 @@ func classifyError(err error) string {
 	}
 
 	var schemaErr *validator.ValidationError
+	var respSchemaErr *validator.ResponseValidationError
 	switch {
 	case e.Is(err, errors.ErrNoMatchingRule):
 		return ResultDenied
 	case e.As(err, &schemaErr):
 		return ResultSchemaFailed
+	case e.As(err, &respSchemaErr), e.Is(err, errors.ErrResponseSchemaFailed):
+		return ResultResponseSchema
+	case e.Is(err, errors.ErrDestinationDenied),
+		e.Is(err, errors.ErrDestinationMismatch),
+		e.Is(err, errors.ErrDomainDenied),
+		e.Is(err, errors.ErrDNSTunneling):
+		return ResultDestination
+	case e.Is(err, errors.ErrRateLimited):
+		return ResultRateLimited
+	case e.Is(err, errors.ErrToolDenied):
+		return ResultToolDenied
+	case e.Is(err, errors.ErrUpstreamTLS):
+		return ResultUpstreamFailed
 	case e.Is(err, errors.ErrInvalidJSON),
 		e.Is(err, errors.ErrMalformedRequest),
 		e.Is(err, errors.ErrRequestBodyUnreadable):
@@ -79,6 +99,8 @@ func classifyError(err error) string {
 		return ResultTooLarge
 	case e.Is(err, errors.ErrMaskingFailed):
 		return ResultMaskFailed
+	case e.Is(err, errors.ErrSecretResolutionFailed):
+		return ResultSecretFailed
 	case e.Is(err, errors.ErrTLSNotMasked),
 		e.Is(err, errors.ErrMaskingUnsupportedProtocol),
 		e.Is(err, errors.ErrTLSNotIntercepted),

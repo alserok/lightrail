@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/errors"
 )
 
@@ -14,27 +13,27 @@ import (
 // cannot grow without bound when keys are written but never read again.
 const pruneInterval = time.Minute
 
-// Cache is a thread-safe, in-memory Backend.
-type Cache struct {
-	mu        sync.RWMutex
-	items     map[string]entry
-	lastPrune time.Time
-}
-
 type entry struct {
 	value     []byte
 	expiresAt time.Time // zero means the entry never expires
 }
 
 // New creates an empty in-memory cache.
-func New() *Cache {
-	return &Cache{items: make(map[string]entry)}
+func New() *cache {
+	return &cache{items: make(map[string]entry)}
+}
+
+// cache is a thread-safe, in-memory Backend.
+type cache struct {
+	mu        sync.RWMutex
+	items     map[string]entry
+	lastPrune time.Time
 }
 
 // Get returns the value stored under key, or cache.ErrNotFound when the key is
 // missing or has expired. An expired key is dropped so it cannot be served
 // later.
-func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
+func (c *cache) Get(ctx context.Context, key string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -65,7 +64,7 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 // Set stores value under key for ttl. A ttl <= 0 means the entry never expires.
-func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+func (c *cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -91,8 +90,6 @@ func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 	return nil
 }
 
-// Close implements cache.Backend. The in-memory cache owns no external
+// Close implements cache.Cache. The in-memory cache owns no external
 // resources, so this is a no-op.
-func (c *Cache) Close() error { return nil }
-
-var _ cache.Backend = (*Cache)(nil)
+func (c *cache) Close() error { return nil }

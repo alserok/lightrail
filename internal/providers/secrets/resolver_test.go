@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/alserok/lightrail/internal/config"
+	lrerrors "github.com/alserok/lightrail/internal/errors"
 )
 
 type testBackend struct {
@@ -73,7 +74,7 @@ func TestResolverRequiresProvider(t *testing.T) {
 	_, err := NewResolver([]config.SecretBinding{
 		{Name: "token", Endpoint: config.Endpoint{Value: "example.com"}, Ref: "aws-sm://secret", Inject: config.SecretInject{Header: "Authorization"}},
 	}, nil)
-	if !errors.Is(err, ErrProviderMissing) {
+	if !errors.Is(err, lrerrors.ErrProviderMissing) {
 		t.Fatalf("NewResolver() error = %v, want ErrProviderMissing", err)
 	}
 }

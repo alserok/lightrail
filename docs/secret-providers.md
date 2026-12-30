@@ -46,19 +46,61 @@ backend entry, initialized lazily only when a binding actually references it.
 - `query: token` — adds a query parameter.
 - `body: params.api_key` — sets a dotted JSON path to the secret as a JSON string (injected before schema validation).
 
+Request masking runs before injection, so brokered secrets are never redacted.
+
 `inject.env` and `inject.metadata` are rejected at config validation for outbound HTTP.
+
+A binding may carry a `match` block (methods, paths, wildcard headers, query
+values) so a credential is only injected into matching requests. Non-matching
+requests do not trigger a provider fetch and do not receive the secret.
+
+## Caching, refresh, and dynamic leases
+
+A binding may set `ttl`, `refresh_before`, and `stale_ttl`:
+
+```yaml
+bindings:
+  - name: tenant-token
+    endpoint: { type: exact, value: api.example.com }
+    match:
+      methods: [POST]
+      paths: ["/v1/*"]
+      headers: { X-Tenant: acme }
+    ref: "vault://database/creds/readonly#password"
+    inject: { header: Authorization, prefix: "Bearer " }
+    ttl: 10m
+    refresh_before: 2m
+    stale_ttl: 30s
+```
+
+- `ttl` caches resolved values in process memory. `refresh_before` starts a
+  background refresh ahead of expiry; `stale_ttl` allows serving the last value
+  if a refresh fails within that grace window. Outside the grace window a failed
+  refresh blocks the request (fail-closed).
+- Concurrent refreshes for the same reference are collapsed into a single
+  provider call (single-flight), avoiding a thundering herd across requests.
+- Providers that expose dynamic leases (Vault database/cloud credential engines)
+  return lease metadata via `GetWithLease`. Renewable leases are renewed in
+  place before expiry (`RenewLease`) without re-reading or changing the secret
+  value; a failed renewal triggers a fresh fetch, and expiration drops the
+  cached value. Non-Vault providers use the binding TTL rotation above.
+- `audit.enabled: true` records each secret injection with the binding name,
+  host, and trace/span IDs — never the secret value.
+- `env://` references are always read directly.
+
+HTTPS requests require TLS interception: a binding (or schema/masking rule) on
+an HTTPS host is enforced only when the host is listed in the matched rule's
+`mitm_hosts` and the CA is configured. Otherwise TLS passes through untouched
+and the matched rule rejects the connection rather than forwarding it without
+the credential or inspection.
 
 ## Providers
 
-See [`examples/providers/`](../examples/providers/) for ready-to-validate
-examples:
-
-- `aws.yaml` — AWS Secrets Manager
-- `gcp.yaml` — GCP Secret Manager
-- `azure.yaml` — Azure Key Vault
-- `hashicorp-vault.yaml` — Vault (token, Kubernetes SA, JWT, AppRole auth)
-- `kubernetes.yaml` — Kubernetes Secrets
-- `encrypted-file.yaml` — AES-256-GCM encrypted local file
+The runnable LangChain demos include Vault token-auth configuration in
+[`examples/agent-docker/lightrail/config.yaml`](../examples/agent-docker/lightrail/config.yaml)
+and [`examples/agent-k8s/lightrail/config.yaml`](../examples/agent-k8s/lightrail/config.yaml).
+Other providers use the same `secrets_provider` block shape with the
+provider-specific fields described below.
 
 ### Vault
 
@@ -104,8 +146,8 @@ Create one with the sidecar's --seal flag:
 
 ```bash
 echo '{"api-token":"super-secret-value","db-password":"db-secret"}' \
-  | go run ./cmd/lightrail-sidecar --seal --key-env LIGHTRAIL_FILE_KEY \
-    > examples/providers/secrets.enc.json
+  | go run ./cmd/lightrail --seal --key-env LIGHTRAIL_FILE_KEY \
+    > secrets.enc.json
 ```
 
 The key is read from `--key-env` or `--key-file`.

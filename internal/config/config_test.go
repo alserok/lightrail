@@ -1,6 +1,7 @@
 package config
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -617,30 +618,40 @@ func TestLoadAndMustLoad(t *testing.T) {
 		t.Fatalf("Port = %d, want 16001", cfg.Port)
 	}
 
-	must := MustLoad(path)
-	if must == nil || must.Port != 16001 {
+	if err := flag.Set("config", path); err != nil {
+		t.Fatalf("flag.Set(config) error = %v", err)
+	}
+	must := MustLoad()
+	if must == nil || must.Port != 16001 || must.ConfigPath != path {
 		t.Fatalf("MustLoad() = %#v", must)
 	}
 }
 
 func TestMustLoadPanicsOnError(t *testing.T) {
 	path := writeConfig(t, "port: 70000\n")
+	if err := flag.Set("config", path); err != nil {
+		t.Fatalf("flag.Set(config) error = %v", err)
+	}
 
 	defer func() {
 		if recover() == nil {
 			t.Fatal("MustLoad() did not panic")
 		}
 	}()
-	_ = MustLoad(path)
+	_ = MustLoad()
 }
 
 func TestMustLoadPanicsOnMissingFile(t *testing.T) {
+	if err := flag.Set("config", filepath.Join(t.TempDir(), "missing.yaml")); err != nil {
+		t.Fatalf("flag.Set(config) error = %v", err)
+	}
+
 	defer func() {
 		if recover() == nil {
 			t.Fatal("MustLoad() did not panic")
 		}
 	}()
-	_ = MustLoad(filepath.Join(t.TempDir(), "missing.yaml"))
+	_ = MustLoad()
 }
 
 func TestDurationRoundTrip(t *testing.T) {

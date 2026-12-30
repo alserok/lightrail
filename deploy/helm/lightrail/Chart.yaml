@@ -1,0 +1,6 @@
+apiVersion: v2
+name: lightrail
+description: Reusable Helm library templates for injecting the Lightrail egress sidecar and redirect init container
+type: library
+version: 0.1.0
+appVersion: "beta-0.0.2"

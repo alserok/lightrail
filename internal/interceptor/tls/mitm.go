@@ -148,7 +148,13 @@ func (m *MITMTerminator) generateCertificate(host string) (*tls.Certificate, err
 		NotAfter:     time.Now().Add(leafValidity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{host},
+	}
+	// RFC 5280: an IP address belongs in iPAddress SANs, not dNSName. Clients
+	// verifying a connection to an IP literal reject a DNS SAN containing it.
+	if ip := net.ParseIP(host); ip != nil {
+		template.IPAddresses = []net.IP{ip}
+	} else {
+		template.DNSNames = []string{host}
 	}
 
 	derBytes, err := x509.CreateCertificate(rand.Reader, template, m.caCert, &key.PublicKey, m.caKey)

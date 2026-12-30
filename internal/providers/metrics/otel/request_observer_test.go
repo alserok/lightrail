@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/alserok/lightrail/internal/errors"
-	"github.com/alserok/lightrail/internal/schema/validator"
+	"github.com/alserok/lightrail/internal/utils/schema/validator"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
@@ -28,6 +28,7 @@ func TestClassifyError(t *testing.T) {
 		{"malformed request", errors.ErrMalformedRequest, ResultInvalidRequest},
 		{"unreadable request body", errors.ErrRequestBodyUnreadable, ResultInvalidRequest},
 		{"masking failed", errors.ErrMaskingFailed, ResultMaskFailed},
+		{"secret resolution failed", errors.ErrSecretResolutionFailed, ResultSecretFailed},
 		{"tls not masked", errors.ErrTLSNotMasked, ResultUnsupported},
 		{"masking unsupported protocol", errors.ErrMaskingUnsupportedProtocol, ResultUnsupported},
 		{"generic", io.ErrUnexpectedEOF, ResultUpstreamFailed},

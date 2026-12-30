@@ -12,17 +12,21 @@ import (
 // Request outcomes recorded in the result attribute of lightrail.requests.
 // These are stable identifiers: dashboards and alerts depend on them.
 const (
-	ResultAllowed        = "allowed"         // forwarded upstream successfully
-	ResultCached         = "cached"          // served from the response cache
-	ResultPassthrough    = "passthrough"     // relayed without inspection
-	ResultDenied         = "denied"          // no rule matched the destination
-	ResultSchemaFailed   = "schema_failed"   // body failed JSON Schema validation
-	ResultTooLarge       = "too_large"       // request body over max_request_bytes
-	ResultInvalidRequest = "invalid_request" // malformed request or unreadable body
-	ResultSecretFailed   = "secret_failed"   // secret resolution blocked the request
-	ResultMaskFailed     = "mask_failed"     // masking could not be applied
-	ResultUpstreamFailed = "upstream_failed" // dial/write/read of upstream failed
-	ResultUnsupported    = "unsupported"     // protocol cannot satisfy the rule
+	ResultAllowed        = "allowed"            // forwarded upstream successfully
+	ResultCached         = "cached"             // served from the response cache
+	ResultPassthrough    = "passthrough"        // relayed without inspection
+	ResultDenied         = "denied"             // no rule matched the destination
+	ResultSchemaFailed   = "schema_failed"      // body failed JSON Schema validation
+	ResultTooLarge       = "too_large"          // body over max_request_bytes or max_response_bytes
+	ResultInvalidRequest = "invalid_request"    // malformed request or unreadable body
+	ResultSecretFailed   = "secret_failed"      // secret resolution blocked the request
+	ResultMaskFailed     = "mask_failed"        // masking could not be applied
+	ResultUpstreamFailed = "upstream_failed"    // dial/write/read of upstream failed
+	ResultUnsupported    = "unsupported"        // protocol cannot satisfy the rule
+	ResultDestination    = "destination_denied" // SSRF/destination binding or DNS policy denied
+	ResultRateLimited    = "rate_limited"       // token bucket rejected the request
+	ResultToolDenied     = "tool_denied"        // MCP/JSON-RPC policy rejected the call
+	ResultResponseSchema = "response_schema_failed"
 )
 
 // Cache lookup outcomes.

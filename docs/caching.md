@@ -36,7 +36,11 @@ cache:
 ## Semantics
 
 - Only `GET`/`HEAD` requests that return `2xx` are stored.
+- Streaming responses (SSE and NDJSON media types) are never cached, over
+  HTTP/1.1 or HTTP/2.
 - The cache key is `method|host|path|query|sha256(body)`.
+- `response_schema` is validated on the complete upstream body **before** a
+  response is masked, cached, or delivered.
 - Responses are masked **before** they are stored, so cached entries are
   already redacted.
 - `cache_ttl: 0` (the default) disables caching for that rule.

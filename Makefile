@@ -1,13 +1,10 @@
 GO ?= go
 BIN := bin/lightrail-sidecar
-ifeq ($(OS),Windows_NT)
-BIN := bin/lightrail-sidecar.exe
-endif
 
 .PHONY: build test test-race vet fmt tidy clean
 
 build:
-	$(GO) build -trimpath -o $(BIN) ./cmd/lightrail-sidecar
+	$(GO) build -trimpath -o $(BIN) ./cmd/lightrail
 
 test:
 	$(GO) test ./...

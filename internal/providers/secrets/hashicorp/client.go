@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alserok/lightrail/internal/config"
+	"github.com/alserok/lightrail/internal/providers/secrets/lease"
 	vault "github.com/hashicorp/vault/api"
 )
 
@@ -201,28 +202,69 @@ func (p *VaultProvider) Get(
 	ctx context.Context,
 	ref string,
 ) ([]byte, error) {
+	secret, err := p.GetWithLease(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return secret.Value, nil
+}
+
+// GetWithLease reads a Vault secret and returns lease metadata when the path is
+// a dynamic secret engine. KV v2 secrets have no lease and report zero lease
+// fields; callers then use the binding's TTL for rotation.
+func (p *VaultProvider) GetWithLease(
+	ctx context.Context,
+	ref string,
+) (lease.Secret, error) {
 	path, key, found := strings.Cut(ref, "#")
 	if !found || path == "" || key == "" {
-		return nil, fmt.Errorf("Vault reference must be path#key")
+		return lease.Secret{}, fmt.Errorf("Vault reference must be path#key")
 	}
 	secret, err := p.client.Logical().ReadWithContext(ctx, path)
 	if err != nil {
-		return nil, fmt.Errorf("Vault read: %w", err)
+		return lease.Secret{}, fmt.Errorf("Vault read: %w", err)
 	}
 
 	if secret == nil {
-		return nil, fmt.Errorf("Vault secret %q not found", ref)
+		return lease.Secret{}, fmt.Errorf("Vault secret %q not found", ref)
 	}
 
-	data, ok := secret.Data["data"].(map[string]interface{})
-	if !ok {
-		return nil, fmt.Errorf("invalid Vault KV v2 response")
+	var data map[string]interface{}
+	if nested, ok := secret.Data["data"].(map[string]interface{}); ok {
+		data = nested
+	} else {
+		// Dynamic engines return fields at the top level rather than under a
+		// KV v2 "data" envelope.
+		data = secret.Data
 	}
-
 	value, ok := data[key].(string)
 	if !ok {
-		return nil, fmt.Errorf("Vault secret has no string field %q", key)
+		return lease.Secret{}, fmt.Errorf("Vault secret has no string field %q", key)
 	}
 
-	return []byte(value), nil
+	return lease.Secret{
+		Value:         []byte(value),
+		LeaseID:       secret.LeaseID,
+		LeaseDuration: time.Duration(secret.LeaseDuration) * time.Second,
+		Renewable:     secret.Renewable,
+	}, nil
+}
+
+// RenewLease renews a dynamic secret lease.
+func (p *VaultProvider) RenewLease(ctx context.Context, leaseID string, increment time.Duration) (time.Duration, error) {
+	if leaseID == "" {
+		return 0, fmt.Errorf("Vault lease ID is empty")
+	}
+	seconds := int(increment.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	secret, err := p.client.Sys().RenewWithContext(ctx, leaseID, seconds)
+	if err != nil {
+		return 0, fmt.Errorf("renew Vault lease: %w", err)
+	}
+	if secret == nil {
+		return 0, fmt.Errorf("renew Vault lease: empty response")
+	}
+	return time.Duration(secret.LeaseDuration) * time.Second, nil
 }

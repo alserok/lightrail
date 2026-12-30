@@ -1,0 +1,206 @@
+# The agent pod: agent + transparent Lightrail sidecar in the pod's shared
+# network namespace, plus init containers that gate startup.
+#
+# Init order matters: everything that talks to the cluster directly runs BEFORE
+# the redirect rules exist. The sidecar container starts only after every init
+# container completes, so the redirect rules must be installed last.
+#
+# The agent has no proxy variables and no sidecar address. Its only trust
+# setting is SSL_CERT_FILE pointing at the CA that signs the leaf certificate
+# Lightrail mints for the MITM-intercepted openai-mock hostname.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent
+  labels:
+    app: agent
+spec:
+  replicas: 1
+  # One agent per Deployment: recreate instead of running two demos at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agent
+  template:
+    metadata:
+      labels:
+        app: agent
+    spec:
+      automountServiceAccountToken: false
+      # blocked.example is mapped to a non-loopback TEST-NET address so the
+      # agent's request is captured by the redirect and rejected by Lightrail's
+      # DNS name policy (which runs before any upstream dial).
+      hostAliases:
+        - ip: "192.0.2.1"
+          hostnames:
+            - blocked.example
+      initContainers:
+        # Wait for the vault-seed Job to write the token so the first brokered
+        # request does not race the seed. The root token is demo-only.
+        - name: wait-for-vault-secret
+          image: curlimages/curl:8.10.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              until curl -sf -H "X-Vault-Token: root" \
+                http://vault:8200/v1/secret/data/lightrail/api-token >/dev/null; do
+                echo "waiting for the vault secret"
+                sleep 3
+              done
+        - name: wait-for-ollama
+          image: curlimages/curl:8.10.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              until curl -sf http://ollama:11434/api/tags >/dev/null; do
+                echo "waiting for ollama"
+                sleep 3
+              done
+        - name: wait-for-mcp
+          image: curlimages/curl:8.10.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              until curl -sf http://mcp:3000/health >/dev/null; do
+                echo "waiting for mcp"
+                sleep 3
+              done
+        - name: wait-for-openai-mock
+          image: curlimages/curl:8.10.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              # The mock requires mTLS with a CA-signed client certificate;
+              # this readiness check verifies the demo CA and presents it.
+              until curl -sf \
+                --cacert /etc/lightrail/certs/ca.crt \
+                --cert /etc/lightrail/certs/lightrail-client.crt \
+                --key /etc/lightrail/certs/lightrail-client.key \
+                https://openai-mock/ >/dev/null; do
+                echo "waiting for openai-mock"
+                sleep 3
+              done
+          volumeMounts:
+            - name: client
+              mountPath: /etc/lightrail/certs
+              readOnly: true
+        # Installs the transparent redirect rules in the pod's shared network
+        # namespace. Uses the same Lightrail image in --install-redirect mode
+        # (nftables over netlink: no shell or iptables binary); root and
+        # NET_ADMIN are needed only for this one-shot step, while the sidecar
+        # itself keeps running unprivileged.
+        - name: redirect
+          image: ghcr.io/alserok/lightrail:latest
+          imagePullPolicy: IfNotPresent
+          args: ["--install-redirect", "--config", "/etc/lightrail/config.yaml"]
+          securityContext:
+            runAsUser: 0
+            capabilities:
+              add: ["NET_ADMIN"]
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/lightrail
+              readOnly: true
+      containers:
+        # Transparent egress sidecar. The image runs as uid 65532 (nonroot), so
+        # its own upstream dials bypass the redirect rules it installed.
+        - name: lightrail
+          image: ghcr.io/alserok/lightrail:latest
+          imagePullPolicy: IfNotPresent
+          args: ["--config", "/etc/lightrail/config.yaml"]
+          env:
+            # Dev-mode Vault token for token auth in the policy. Production
+            # uses kubernetes, jwt, or approle auth - see docs/secret-providers.md.
+            - name: VAULT_TOKEN
+              value: root
+          ports:
+            - name: proxy
+              containerPort: 15001
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            tcpSocket:
+              port: 15001
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - name: config
+              mountPath: /etc/lightrail
+              readOnly: true
+            - name: certs
+              mountPath: /etc/lightrail/certs
+              readOnly: true
+        # The LangChain/LangGraph agent: real SDKs, no proxy config. It exits
+        # after the demo; on success the wrapper sleeps so the Deployment stays
+        # healthy for log inspection (restart it with `kubectl rollout restart`).
+        # The sidecar opens Prometheus metrics on port 9090 (not published via
+        # a Service; scrape the pod IP or port-forward for inspection).
+        - name: agent
+          image: lightrail-langchain-agent:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              python -u agent.py
+              rc=$?
+              if [ "$rc" -ne 0 ]; then
+                exit "$rc"
+              fi
+              echo "langchain: demo finished; sleeping so the pod stays Ready for log inspection"
+              exec sleep infinity
+          env:
+            # Trust the CA that signs the leaf certificates Lightrail mints
+            # for the MITM-intercepted openai-mock. This is the only change
+            # the SDKs see.
+            - name: SSL_CERT_FILE
+              value: /etc/lightrail/certs/ca.crt
+            # No /etc/hosts hack on Kubernetes: the OpenAI-compatible mock is
+            # reached through its cluster Service DNS name. The policy MITMs
+            # this hostname exactly as the Compose variant MITMs api.openai.com.
+            - name: OPENAI_BASE_URL
+              value: https://openai-mock/v1
+            - name: OLLAMA_URL
+              value: http://ollama:11434
+            - name: MCP_URL
+              value: http://mcp:3000/mcp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Only the CA certificate is mounted here; the CA private key is
+            # mounted exclusively into the Lightrail sidecar.
+            - name: ca
+              mountPath: /etc/lightrail/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: lightrail-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: ca
+          configMap:
+            name: lightrail-ca
+            defaultMode: 0444
+        - name: client
+          configMap:
+            name: lightrail-client
+            defaultMode: 0444
+        - name: certs
+          configMap:
+            name: lightrail-certs
+            defaultMode: 0444

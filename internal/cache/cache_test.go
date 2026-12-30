@@ -53,11 +53,13 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		Body: []byte(`{"ok":true}`),
 	}
 
-	data, err := Encode(want)
+	data, err := want.Encode()
 	if err != nil {
 		t.Fatalf("Encode() error = %v", err)
 	}
-	got, err := Decode(data)
+
+	var got Entry
+	err = got.Decode(data)
 	if err != nil {
 		t.Fatalf("Decode() error = %v", err)
 	}
@@ -77,21 +79,27 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 }
 
 func TestEncodeNormalizesNilHeader(t *testing.T) {
-	data, err := Encode(Entry{StatusCode: 204})
+	e := Entry{StatusCode: 204}
+
+	data, err := e.Encode()
 	if err != nil {
 		t.Fatalf("Encode() error = %v", err)
 	}
-	got, err := Decode(data)
+
+	var got Entry
+	err = got.Decode(data)
 	if err != nil {
 		t.Fatalf("Decode() error = %v", err)
 	}
+
 	if got.Header == nil {
 		t.Fatal("Header = nil, want an empty map")
 	}
 }
 
 func TestDecodeRejectsGarbage(t *testing.T) {
-	if _, err := Decode([]byte("not json")); err == nil {
+	var got Entry
+	if err := got.Decode([]byte("not json")); err == nil {
 		t.Fatal("Decode(garbage) error = nil, want an error")
 	}
 }

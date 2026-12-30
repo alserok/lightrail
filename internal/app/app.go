@@ -4,12 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/alserok/lightrail/internal/config"
 	"github.com/alserok/lightrail/internal/interceptor"
+	"github.com/alserok/lightrail/internal/interceptor/policies/dns"
 	"github.com/alserok/lightrail/internal/logger"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
@@ -17,11 +16,8 @@ import (
 	"github.com/alserok/lightrail/internal/version"
 )
 
-func MustStart(cfg *config.Config) {
+func MustStart(ctx context.Context, cfg *config.Config, configPath ...string) {
 	logo()
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 
 	l, err := logger.New(os.Stdout, cfg.LogLevel)
 	if err != nil {
@@ -89,10 +85,37 @@ func MustStart(cfg *config.Config) {
 
 		intr.SetMetrics(recorder)
 
-		l.Info("metrics enabled",
+		l.Info(
+			"metrics enabled",
 			"otlp_endpoint", cfg.Metrics.OTLPEndpoint,
 			"prometheus", metricsotel.ScrapeAddr(),
-			"interval", cfg.Metrics.Interval.Std())
+			"interval", cfg.Metrics.Interval.Std(),
+		)
+	}
+
+	// Optional policy-aware DNS proxy. When enabled together with
+	// --install-redirect, client port 53 traffic is steered here and checked
+	// against the same DNS allow/deny policy and private-answer protections.
+	if cfg.DNS != nil && cfg.DNS.Proxy != nil && cfg.DNS.Proxy.Enabled {
+		dnsPolicy, dnsErr := dnspolicy.NewPolicy(cfg.DNS)
+		if dnsErr != nil {
+			panic(dnsErr)
+		}
+
+		proxy := dnspolicy.NewProxy(cfg.DNS, dnsPolicy, l)
+
+		go func() {
+			l.Info("DNS policy proxy enabled", "listen_port", proxy.Port())
+			if runErr := proxy.Run(ctx); runErr != nil {
+				l.Error("DNS policy proxy stopped", "error", runErr)
+			}
+		}()
+	}
+
+	if cfg.ConfigPath != "" {
+		go cfg.Watch(ctx, cfg.ConfigPath, cfg, func(next *config.Config) error {
+			return intr.Reload(ctx, next)
+		})
 	}
 
 	l.Info("starting lightrail sidecar", "port", cfg.Port)
