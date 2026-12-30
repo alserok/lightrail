@@ -112,6 +112,12 @@ func MustStart(ctx context.Context, cfg *config.Config, configPath ...string) {
 		}()
 	}
 
+	if cfg.ConfigPath != "" {
+		go cfg.Watch(ctx, cfg.ConfigPath, cfg, func(next *config.Config) error {
+			return intr.Reload(ctx, next)
+		})
+	}
+
 	l.Info("starting lightrail sidecar", "port", cfg.Port)
 
 	if err = intr.Run(ctx); err != nil {

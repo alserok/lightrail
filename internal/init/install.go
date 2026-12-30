@@ -27,6 +27,7 @@ const (
 //   - output non-DNS UDP is rejected with ICMP port-unreachable so QUIC/HTTP3
 //     clients fall back to TCP. Loopback is exempt because container DNS
 //     resolvers rewrite resolver queries to loopback ports.
+//
 // MustInstall is the startup variant of Install.
 func MustInstall(cfg Config) {
 	if err := Install(cfg); err != nil {

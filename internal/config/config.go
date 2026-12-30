@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -41,6 +42,12 @@ const (
 	defaultMark                     = 1337
 	defaultServiceName              = "lightrail"
 	defaultMetricsPath              = "/metrics"
+	defaultConfigPath               = "/etc/lightrail/config.yaml"
+)
+
+var (
+	configPathFlag      = flag.String("config", defaultConfigPath, "path to the configuration file")
+	installRedirectFlag = flag.Bool("install-redirect", false, "install the transparent netfilter redirect rules in the current network namespace and exit (Linux, requires root/CAP_NET_ADMIN)")
 )
 
 var defaultMetricsInterval = 15 * time.Second
@@ -53,6 +60,8 @@ var (
 
 // Config is the root Lightrail configuration document.
 type Config struct {
+	ConfigPath      string            `yaml:"config_path,omitempty"`
+	InstallRedirect bool              `yaml:"install_redirect,omitempty"`
 	Port            int               `yaml:"port"`
 	LogLevel        string            `yaml:"log_level"`
 	Throughput      Throughput        `yaml:"throughput"`
@@ -349,12 +358,18 @@ func Default() *Config {
 	}
 }
 
-// MustLoad loads configuration from path and panics on error.
-func MustLoad(path string) *Config {
-	cfg, err := Load(path)
+// MustLoad parses flags, loads configuration from the config flag and panics
+// on error. Flag values overwrite values parsed from the configuration file.
+func MustLoad() *Config {
+	flag.Parse()
+
+	cfg, err := Load(*configPathFlag)
 	if err != nil {
 		panic(err)
 	}
+
+	cfg.ConfigPath = *configPathFlag
+	cfg.InstallRedirect = *installRedirectFlag
 	return cfg
 }
 
