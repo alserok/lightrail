@@ -77,7 +77,7 @@ jobs:
             org.opencontainers.image.description=Egress sidecar for AI agents
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: extra/Dockerfile
