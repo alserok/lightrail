@@ -1,4 +1,4 @@
-﻿// Package dnspolicy implements DNS-name policy checks and a minimal DNS wire
+// Package dnspolicy implements DNS-name policy checks and a minimal DNS wire
 // parser used by the optional policy-aware DNS proxy and destination guard.
 package dnspolicy
 

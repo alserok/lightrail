@@ -1,4 +1,4 @@
-﻿package app
+package app
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 	"github.com/alserok/lightrail/internal/version"
 )
 
-func MustStart(ctx context.Context, cfg *config.Config) {
+func MustStart(ctx context.Context, cfg *config.Config, configPath ...string) {
 	logo()
 
 	l, err := logger.New(os.Stdout, cfg.LogLevel)

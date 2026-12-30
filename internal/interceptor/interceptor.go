@@ -1,4 +1,4 @@
-﻿// Package interceptor implements the transparent TCP egress data path.
+// Package interceptor implements the transparent TCP egress data path.
 package interceptor
 
 import (
@@ -12,6 +12,7 @@ import (
 
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/config"
+	destinationpkg "github.com/alserok/lightrail/internal/interceptor/destination"
 	"github.com/alserok/lightrail/internal/interceptor/handlers"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/http1"
@@ -20,7 +21,6 @@ import (
 	"github.com/alserok/lightrail/internal/interceptor/handlers/tls"
 	"github.com/alserok/lightrail/internal/interceptor/policies"
 	"github.com/alserok/lightrail/internal/interceptor/protocols"
-	"github.com/alserok/lightrail/internal/interceptor/remote"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
 	"github.com/alserok/lightrail/internal/logger"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
@@ -73,64 +73,12 @@ type dataPlane struct {
 	audit        bool
 }
 
-func compileDataPlane(ctx context.Context, cfg *config.Config, relayPool workerpool.Pool) (*dataPlane, error) {
-	v, err := validator.NewValidator(ctx, cfg.Rules)
-	if err != nil {
-		return nil, fmt.Errorf("build validator: %w", err)
-	}
-
-	maskers := make(map[int]*masking.RuleMasker)
-	mitmTerminators := make(map[int]*interceptortls.MITMTerminator)
-
-	for idx, rule := range cfg.Rules {
-		traffic := rule.Rule
-		if traffic != nil && len(traffic.MITMHosts) > 0 {
-			terminator, err := interceptortls.NewMITMTerminator(traffic.MITMCACert, traffic.MITMCACKey)
-			if err != nil {
-				return nil, fmt.Errorf("rules[%d].mitm: %w", idx, err)
-			}
-			mitmTerminators[idx] = terminator
-		}
-		if traffic != nil && len(traffic.Masking) > 0 {
-			ruleMasker, err := masking.Compile(traffic.Masking)
-			if err != nil {
-				return nil, fmt.Errorf("rules[%d].masking: %w", idx, err)
-			}
-			maskers[idx] = ruleMasker
-		}
-	}
-
-	cacheStore, err := cache.NewCache(cfg.Cache)
-	if err != nil {
-		return nil, fmt.Errorf("cache: %w", err)
-	}
-
-	policies, err := policy.Compile(cfg)
-	if err != nil {
-		_ = cacheStore.Close()
-		return nil, fmt.Errorf("compile policy: %w", err)
-	}
-
-	dp := &dataPlane{
-		cache: cacheStore,
-		audit: policies.Audit,
-	}
-	dp.tlsHandler = tls.NewHandler(v, maskers, mitmTerminators, cacheStore, relayPool)
-	dp.http1Handler = http1.NewHandler(v, maskers, cacheStore)
-	dp.http2Handler = http2.NewHandler(v, maskers, cacheStore)
-	dp.rawHandler = raw.NewHandler(v, maskers, relayPool)
-	for _, h := range []any{dp.tlsHandler, dp.http1Handler, dp.http2Handler, dp.rawHandler} {
-		if setter, ok := h.(interface{ SetPolicies(*policy.Set) }); ok {
-			setter.SetPolicies(policies)
-		}
-	}
-	return dp, nil
-}
-
 // NewInterceptor builds an interceptor and compiles the configured rules.
 func NewInterceptor(ctx context.Context, cfg *config.Config) (*interceptor, error) {
 	maxConns := max(1, cfg.Throughput.MaxConcurrentConnections)
+
 	relayPool := workerpool.New(ctx, maxConns*2)
+
 	dp, err := compileDataPlane(ctx, cfg, relayPool)
 	if err != nil {
 		return nil, err
@@ -181,7 +129,31 @@ type interceptor struct {
 	closed  bool
 }
 
-func (i *interceptor) attachLocked(dp *dataPlane) {
+// Reload atomically replaces the compiled data plane with cfg. Listener port,
+// concurrency limits, DNS proxy and secret provider configuration require a
+// process restart and are rejected or ignored here.
+func (i *interceptor) Reload(ctx context.Context, cfg *config.Config) error {
+	if cfg.Port != i.port {
+		return fmt.Errorf("reload: port change %d -> %d requires restart", i.port, cfg.Port)
+	}
+
+	if cfg.Throughput.MaxConcurrentConnections > 0 && cfg.Throughput.MaxConcurrentConnections != i.maxConcurrentConnections {
+		return fmt.Errorf("reload: throughput change %d -> %d requires restart", i.maxConcurrentConnections, cfg.Throughput.MaxConcurrentConnections)
+	}
+
+	dp, err := compileDataPlane(ctx, cfg, i.relayPool)
+	if err != nil {
+		return err
+	}
+
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	if i.closed {
+		_ = dp.cache.Close()
+		return fmt.Errorf("reload: interceptor is closed")
+	}
+
 	if i.metrics != nil {
 		dp.tlsHandler.SetMetrics(i.metrics)
 		dp.http1Handler.SetMetrics(i.metrics)
@@ -194,39 +166,18 @@ func (i *interceptor) attachLocked(dp *dataPlane) {
 		dp.http1Handler.SetSecretResolver(i.secretResolver)
 		dp.http2Handler.SetSecretResolver(i.secretResolver)
 	}
-}
 
-// Reload atomically replaces the compiled data plane with cfg. Listener port,
-// concurrency limits, DNS proxy and secret provider configuration require a
-// process restart and are rejected or ignored here.
-func (i *interceptor) Reload(ctx context.Context, cfg *config.Config) error {
-	if i == nil {
-		return nil
-	}
-	if cfg.Port != i.port {
-		return fmt.Errorf("reload: port change %d -> %d requires restart", i.port, cfg.Port)
-	}
-	dp, err := compileDataPlane(ctx, cfg, i.relayPool)
-	if err != nil {
-		return err
-	}
-
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.closed {
-		_ = dp.cache.Close()
-		return fmt.Errorf("reload: interceptor is closed")
-	}
-	i.attachLocked(dp)
 	if i.cache != nil {
 		i.retiredCache = append(i.retiredCache, i.cache)
 	}
+
 	i.cache = dp.cache
 	i.tlsHandler = dp.tlsHandler
 	i.http1Handler = dp.http1Handler
 	i.http2Handler = dp.http2Handler
 	i.rawHandler = dp.rawHandler
 	i.audit = dp.audit
+
 	return nil
 }
 
@@ -235,8 +186,10 @@ func (i *interceptor) SetMetrics(m *metricsotel.Recorder) {
 	if i == nil {
 		return
 	}
+
 	i.mu.Lock()
 	defer i.mu.Unlock()
+
 	i.metrics = m
 	i.tlsHandler.SetMetrics(m)
 	i.http1Handler.SetMetrics(m)
@@ -249,11 +202,14 @@ func (i *interceptor) SetSecretResolver(resolver *secretproviders.Resolver) {
 	if i == nil {
 		return
 	}
+
 	i.mu.Lock()
 	defer i.mu.Unlock()
+
 	if resolver != nil {
 		resolver.SetAudit(i.audit)
 	}
+
 	i.secretResolver = resolver
 	i.tlsHandler.SetSecretResolver(resolver)
 	i.http1Handler.SetSecretResolver(resolver)
@@ -263,15 +219,15 @@ func (i *interceptor) SetSecretResolver(resolver *secretproviders.Resolver) {
 // Close releases the resources held by the interceptor, including caches kept
 // alive by hot reload generations. It is safe to call more than once.
 func (i *interceptor) Close() error {
-	if i == nil {
-		return nil
-	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+
 	if i.closed {
 		return nil
 	}
+
 	i.closed = true
+
 	var first error
 	for _, c := range append(i.retiredCache, i.cache) {
 		if c == nil {
@@ -281,8 +237,10 @@ func (i *interceptor) Close() error {
 			first = err
 		}
 	}
+
 	i.retiredCache = nil
 	i.cache = nil
+
 	return first
 }
 
@@ -357,7 +315,7 @@ func (i *interceptor) handleConnection(
 		return e.New("connection is not TCP")
 	}
 
-	destination, err := remote.GetOriginalDestination(tcpClient)
+	destination, err := destinationpkg.GetOriginalDestination(tcpClient)
 	if err != nil {
 		return fmt.Errorf("get original destination: %w", err)
 	}
@@ -395,4 +353,61 @@ func (i *interceptor) handleConnection(
 	default:
 		return rawHandler.Handle(ctx, client, reader, destination)
 	}
+}
+
+func compileDataPlane(ctx context.Context, cfg *config.Config, relayPool workerpool.Pool) (*dataPlane, error) {
+	v, err := validator.NewValidator(ctx, cfg.Rules)
+	if err != nil {
+		return nil, fmt.Errorf("build validator: %w", err)
+	}
+
+	maskers := make(map[int]*masking.RuleMasker)
+	mitmTerminators := make(map[int]*interceptortls.MITMTerminator)
+
+	for idx, rule := range cfg.Rules {
+		traffic := rule.Rule
+		if traffic != nil && len(traffic.MITMHosts) > 0 {
+			terminator, err := interceptortls.NewMITMTerminator(traffic.MITMCACert, traffic.MITMCACKey)
+			if err != nil {
+				return nil, fmt.Errorf("rules[%d].mitm: %w", idx, err)
+			}
+			mitmTerminators[idx] = terminator
+		}
+		if traffic != nil && len(traffic.Masking) > 0 {
+			ruleMasker, err := masking.Compile(traffic.Masking)
+			if err != nil {
+				return nil, fmt.Errorf("rules[%d].masking: %w", idx, err)
+			}
+			maskers[idx] = ruleMasker
+		}
+	}
+
+	cacheStore, err := cache.NewCache(cfg.Cache)
+	if err != nil {
+		return nil, fmt.Errorf("cache: %w", err)
+	}
+
+	compiledPolicies, err := policies.Compile(cfg)
+	if err != nil {
+		_ = cacheStore.Close()
+		return nil, fmt.Errorf("compile policy: %w", err)
+	}
+
+	dp := &dataPlane{
+		cache: cacheStore,
+		audit: compiledPolicies.Audit,
+	}
+
+	dp.tlsHandler = tls.NewHandler(v, maskers, mitmTerminators, cacheStore, relayPool)
+	dp.http1Handler = http1.NewHandler(v, maskers, cacheStore)
+	dp.http2Handler = http2.NewHandler(v, maskers, cacheStore)
+	dp.rawHandler = raw.NewHandler(v, maskers, relayPool)
+
+	for _, h := range []any{dp.tlsHandler, dp.http1Handler, dp.http2Handler, dp.rawHandler} {
+		if setter, ok := h.(interface{ SetPolicies(*policies.Set) }); ok {
+			setter.SetPolicies(compiledPolicies)
+		}
+	}
+
+	return dp, nil
 }

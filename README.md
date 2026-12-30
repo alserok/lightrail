@@ -112,14 +112,14 @@ binary, so the container image is all you ever deploy:
 
 ```bash
 # Validate a config with the exact checks startup enforces
-go run ./cmd/lightrail-sidecar --validate --config examples/configs/config.yaml
+go run ./cmd/lightrail --validate --config examples/configs/config.yaml
 
 # Same thing through the published image
 docker run --rm -v "${PWD}/examples/configs/config.yaml:/c.yaml:ro" \
   ghcr.io/alserok/lightrail:latest --validate --config /c.yaml
 
 # Seal secrets for the encrypted-file provider (key via env or file)
-echo '{"api-token":"plaintext"}' | go run ./cmd/lightrail-sidecar \
+echo '{"api-token":"plaintext"}' | go run ./cmd/lightrail \
   --seal --key-env LIGHTRAIL_FILE_KEY > secrets.enc.json
 ```
 

@@ -27,8 +27,8 @@ The policy does not validate the contents of `lightrail/config.yaml`. Validate
 policy changes in CI with the sidecar itself:
 
 ```bash
-go run ./cmd/lightrail-sidecar --validate --config path/to/config.yaml
-go run ./cmd/lightrail-sidecar --config path/to/config.yaml \
+go run ./cmd/lightrail --validate --config path/to/config.yaml
+go run ./cmd/lightrail --config path/to/config.yaml \
   --simulate < request.json
 ```
 

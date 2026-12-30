@@ -471,7 +471,7 @@ func (c *Config) normalize() {
 	}
 }
 
-func (c *Config) Watch(ctx context.Context, path string, current *Config) {
+func (c *Config) Watch(ctx context.Context, path string, current *Config, apply ...func(*Config) error) {
 	l := logger.UnwrapContext(ctx)
 
 	fileHash := func(path string) string {
@@ -487,7 +487,7 @@ func (c *Config) Watch(ctx context.Context, path string, current *Config) {
 
 	hash := fileHash(path)
 
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -513,6 +513,13 @@ func (c *Config) Watch(ctx context.Context, path string, current *Config) {
 				continue
 			}
 
+			if len(apply) > 0 && apply[0] != nil {
+				if err := apply[0](cfg); err != nil {
+					l.Error("config reload rejected", "path", path, "error", err)
+					hash = nextHash
+					continue
+				}
+			}
 			current = cfg
 			hash = nextHash
 

@@ -1,4 +1,4 @@
-﻿package dnspolicy
+package dnspolicy
 
 import (
 	"bufio"

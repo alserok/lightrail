@@ -8,8 +8,7 @@ import (
 
 	"github.com/alserok/lightrail/internal/app"
 	"github.com/alserok/lightrail/internal/config"
-	redirect2 "github.com/alserok/lightrail/internal/init"
-	"github.com/alserok/lightrail/internal/interceptor/redirect"
+	initcontainer "github.com/alserok/lightrail/internal/init"
 )
 
 func main() {
@@ -31,7 +30,7 @@ func main() {
 		// and workload share: it exits after installing the rules, so the sidecar
 		// itself keeps running as the unprivileged nonroot user. The listener port
 		// comes from the same config file the sidecar serves with.
-		redirect.Install(redirect2.Config{Port: cfg.Port, ExemptUID: redirect2.DefaultUID, DNSPort: cfg.DNS.Proxy.ListenPort})
+		initcontainer.MustInstall(initcontainer.Config{Port: cfg.Port, ExemptUID: initcontainer.DefaultUID, DNSPort: cfg.DNS.Proxy.ListenPort})
 	default:
 		go cfg.Watch(ctx, *configPath, cfg)
 		app.MustStart(ctx, cfg)

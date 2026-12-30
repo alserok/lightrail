@@ -246,11 +246,18 @@ rule wins):
   collapse and fail-closed fallback outside the grace window. `audit.enabled`
   logs every request outcome and secret injection; Prometheus metrics are
   exposed on `127.0.0.1:9090/metrics`.
+- **OpenTelemetry tracing and metrics**: Lightrail exports `lightrail.proxy`
+  spans and runtime/request metrics over OTLP/gRPC to the bundled
+  `otel-collector` service (`sample_ratio: 1.0`). The collector's debug
+  exporter logs the received spans (including trace/span IDs matching audit
+  logs) and metric points; Prometheus scraping remains enabled alongside OTLP
+  push.
 
 Inspect those in the sidecar logs and from the host:
 
 ```bash
 docker compose -f examples/agent-docker/docker-compose.yml logs -f lightrail
+docker compose -f examples/agent-docker/docker-compose.yml logs otel-collector
 curl -s http://127.0.0.1:9090/metrics | grep lightrail_
 ```
 
@@ -353,7 +360,7 @@ This example is self-contained; every service it runs lives under
 | Path | Role |
 |---|---|
 | `docker-compose.yml` | Stack: OpenAI/Ollama/MCP servers, Vault + seed, Redis, Lightrail, redirect rules, agent |
-| `lightrail/config.yaml` | Egress policy (validate with `go run ./cmd/lightrail-sidecar --validate --config examples/agent-docker/lightrail/config.yaml`) |
+| `lightrail/config.yaml` | Egress policy (validate with `go run ./cmd/lightrail --validate --config examples/agent-docker/lightrail/config.yaml`) |
 | `openai-mock/server.py` | OpenAI-compatible `/v1/chat/completions` over TLS with SSE streaming, scripted tool calls, and required mTLS client certificates |
 | `ollama/server.py` | Deterministic mock Ollama `/api/chat` with NDJSON streaming, plus `/demo/*` policy self-check routes |
 | `mcp/server.py` | Real MCP server (official Python MCP SDK) over stateless Streamable HTTP JSON responses, including the policy-denied `delete_all` tool |

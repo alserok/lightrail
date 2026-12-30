@@ -145,6 +145,16 @@ services:
       timeout: 3s
       retries: 30
 
+  # OpenTelemetry collector receiving Lightrail's OTLP/gRPC traces and
+  # metrics. The debug exporter writes received spans and metric points to its
+  # logs so the demo can prove export without an external observability stack.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.115.1
+    networks:
+      - agent-net
+    volumes:
+      - ./otel-collector/config.yaml:/etc/otelcol-contrib/config.yaml:ro
+
   # Transparent egress sidecar. Owns the shared network namespace.
   lightrail:
     build:
@@ -158,6 +168,8 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
     # Destination binding resolves the Host/SNI through Lightrail's own
     # resolver, so the demo maps api.openai.com here too (the agent's
     # /etc/hosts entry alone is not visible inside the sidecar container).

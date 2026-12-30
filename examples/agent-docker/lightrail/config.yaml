@@ -1,5 +1,5 @@
-﻿# Egress policy for the LangChain/LangGraph agent demo. Validate locally with:
-#   go run ./cmd/lightrail-sidecar --validate --config examples/agent-docker/lightrail/config.yaml
+# Egress policy for the LangChain/LangGraph agent demo. Validate locally with:
+#   go run ./cmd/lightrail --validate --config examples/agent-docker/lightrail/config.yaml
 #
 # Rules match on the HTTP Host header (plain HTTP) or TLS SNI (HTTPS).
 # Everything that matches no rule is denied.
@@ -18,9 +18,22 @@ cache:
 audit:
   enabled: true
 
-# Prometheus scrape endpoint on the sidecar (published on 127.0.0.1:9090 by
+# OpenTelemetry tracing exported over OTLP/gRPC to the demo collector. Every
+# sidecar connection creates a "lightrail.proxy" span (sampled 100% here).
+tracing:
+  service_name: lightrail
+  otlp_endpoint: otel-collector:4317
+  insecure: true
+  sample_ratio: 1.0
+
+# OpenTelemetry metrics are pushed to the same collector over OTLP/gRPC and
+# also exposed through Prometheus (published on 127.0.0.1:9090 by
 # docker-compose.yml).
 metrics:
+  service_name: lightrail
+  otlp_endpoint: otel-collector:4317
+  insecure: true
+  interval: 2s
   prometheus_port: 9090
 
 # DNS governance: name allow/deny lists are enforced during destination

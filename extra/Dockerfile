@@ -17,7 +17,7 @@ ARG TARGETARCH
 # arm64 image. The fallback only matters for builders that set no platform.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
     go build -trimpath -ldflags "-s -w" \
-    -o /out/lightrail ./cmd/lightrail-sidecar
+    -o /out/lightrail ./cmd/lightrail
 
 FROM gcr.io/distroless/static-debian12:nonroot
 

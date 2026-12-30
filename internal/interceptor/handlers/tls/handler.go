@@ -1,4 +1,4 @@
-﻿package tls
+package tls
 
 import (
 	"bufio"
@@ -11,9 +11,11 @@ import (
 
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/errors"
+	destinationpkg "github.com/alserok/lightrail/internal/interceptor/destination"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/http1"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/http2"
+	"github.com/alserok/lightrail/internal/interceptor/policies"
 	interceptortls "github.com/alserok/lightrail/internal/interceptor/tls"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
@@ -83,12 +85,12 @@ type handler struct {
 	// sites need no guards.
 	metrics *metricsotel.Recorder
 
-	policies *policy.Set
+	policies *policies.Set
 }
 
-func (h *handler) SetPolicies(p *policy.Set) {
+func (h *handler) SetPolicies(p *policies.Set) {
 	h.policies = p
-	if setter, ok := h.http2Handler.(interface{ SetPolicies(*policy.Set) }); ok {
+	if setter, ok := h.http2Handler.(interface{ SetPolicies(*policies.Set) }); ok {
 		setter.SetPolicies(p)
 	}
 }
@@ -108,7 +110,7 @@ func (h *handler) SetMetrics(metrics *metricsotel.Recorder) {
 }
 
 func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string, p ...[]byte) error {
-	host, port := destination.SplitDestination(destination)
+	host, port := destinationpkg.SplitDestination(destination)
 
 	var prefix []byte
 	if len(p) > 0 {
@@ -133,7 +135,7 @@ func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Rea
 	}
 
 	rp := h.policies.For(match.Index)
-	if err := policy.CheckDestination(ctx, rp.Guard, match.Traffic, host, destination); err != nil {
+	if err := policies.CheckDestination(ctx, rp.Guard, match.Traffic, host, destination); err != nil {
 		observer := metricsotel.NewRequestObserver(h.metrics, host, "")
 		observer.Fail(err)
 		observer.Done()
@@ -258,7 +260,7 @@ func (h *handler) handleTLSTMITM(
 	observer := metricsotel.NewRequestObserver(h.metrics, host, req.Method)
 	defer observer.Done()
 
-	mitmHost, _ := destination.SplitDestination(req.Host)
+	mitmHost, _ := destinationpkg.SplitDestination(req.Host)
 	if mitmHost == "" {
 		mitmHost = host
 	}
@@ -305,6 +307,6 @@ func (h *handler) handleTLSTMITM(
 		UpstreamTLS:        rp.UpstreamTLS,
 		RateLimiter:        rp.RateLimiter,
 		RateIdentityHeader: rp.RateIdentityHeader,
-		Audit:              policy.AuditEnabled(h.policies),
+		Audit:              policies.AuditEnabled(h.policies),
 	}, rr)
 }

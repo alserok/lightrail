@@ -1,4 +1,4 @@
-﻿package raw
+package raw
 
 import (
 	"bufio"
@@ -7,6 +7,7 @@ import (
 	"net"
 
 	"github.com/alserok/lightrail/internal/errors"
+	destinationpkg "github.com/alserok/lightrail/internal/interceptor/destination"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
 	"github.com/alserok/lightrail/internal/interceptor/policies"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
@@ -56,7 +57,7 @@ func (h *handler) SetMetrics(metrics *metricsotel.Recorder) {
 }
 
 func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Reader, destination string, _ ...[]byte) error {
-	host, port := destination.SplitDestination(destination)
+	host, port := destinationpkg.SplitDestination(destination)
 
 	observer := metricsotel.NewRequestObserver(h.metrics, host, "")
 	defer observer.Done()

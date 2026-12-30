@@ -63,7 +63,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Build sidecar CLI
-        run: go build -trimpath -o /tmp/lightrail-sidecar ./cmd/lightrail-sidecar
+        run: go build -trimpath -o /tmp/lightrail-sidecar ./cmd/lightrail
       - name: Validate example configurations
         run: |
           for config in \

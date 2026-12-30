@@ -1,4 +1,4 @@
-﻿package http1
+package http1
 
 import (
 	"bufio"
@@ -10,7 +10,9 @@ import (
 
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/errors"
+	destinationpkg "github.com/alserok/lightrail/internal/interceptor/destination"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
+	"github.com/alserok/lightrail/internal/interceptor/policies"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
 	"github.com/alserok/lightrail/internal/utils/masking"
@@ -52,10 +54,10 @@ type handler struct {
 	// sites need no guards.
 	metrics *metricsotel.Recorder
 
-	policies *policy.Set
+	policies *policies.Set
 }
 
-func (h *handler) SetPolicies(p *policy.Set) { h.policies = p }
+func (h *handler) SetPolicies(p *policies.Set) { h.policies = p }
 
 func (h *handler) SetSecretResolver(resolver *secretproviders.Resolver) {
 	h.secretResolver = resolver
@@ -78,11 +80,11 @@ func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Rea
 
 	// Matching is on the HTTP Host header, falling back to the redirect
 	// destination when the request carries none.
-	host, port := destination.SplitDestination(req.Host)
+	host, port := destinationpkg.SplitDestination(req.Host)
 	if host == "" {
-		host, port = destination.SplitDestination(destination)
+		host, port = destinationpkg.SplitDestination(destination)
 	} else if port == "" {
-		_, port = destination.SplitDestination(destination)
+		_, port = destinationpkg.SplitDestination(destination)
 	}
 
 	observer := metricsotel.NewRequestObserver(h.metrics, host, req.Method)
@@ -125,7 +127,7 @@ func (h *handler) Handle(ctx context.Context, client net.Conn, reader *bufio.Rea
 		UpstreamTLS:        rp.UpstreamTLS,
 		RateLimiter:        rp.RateLimiter,
 		RateIdentityHeader: rp.RateIdentityHeader,
-		Audit:              policy.AuditEnabled(h.policies),
+		Audit:              policies.AuditEnabled(h.policies),
 	})
 }
 

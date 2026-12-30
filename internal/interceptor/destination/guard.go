@@ -1,4 +1,4 @@
-﻿// Package destination implements destination-address binding and SSRF
+// Package destination implements destination-address binding and SSRF
 // protection for matched traffic.
 package destination
 

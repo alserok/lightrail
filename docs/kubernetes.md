@@ -110,8 +110,8 @@ The policy does not parse `lightrail/config.yaml`. Gate policy changes in CI
 with `--validate` and `--simulate`:
 
 ```bash
-go run ./cmd/lightrail-sidecar --validate --config examples/agent-k8s/lightrail/config.yaml
-go run ./cmd/lightrail-sidecar --config examples/agent-k8s/lightrail/config.yaml \
+go run ./cmd/lightrail --validate --config examples/agent-k8s/lightrail/config.yaml
+go run ./cmd/lightrail --config examples/agent-k8s/lightrail/config.yaml \
   --simulate < request.json    # exit 0 allowed, 2 denied, 1 invalid input
 ```
 

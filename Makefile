@@ -4,7 +4,7 @@ BIN := bin/lightrail-sidecar
 .PHONY: build test test-race vet fmt tidy clean
 
 build:
-	$(GO) build -trimpath -o $(BIN) ./cmd/lightrail-sidecar
+	$(GO) build -trimpath -o $(BIN) ./cmd/lightrail
 
 test:
 	$(GO) test ./...

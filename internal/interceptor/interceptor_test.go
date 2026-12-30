@@ -246,9 +246,6 @@ func TestNilInterceptorSettersAreSafe(t *testing.T) {
 	var i *interceptor
 	i.SetMetrics(nil)
 	i.SetSecretResolver(nil)
-	if err := i.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
 }
 
 func TestInterceptorRunAcceptsAndStops(t *testing.T) {

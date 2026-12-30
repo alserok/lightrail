@@ -1,4 +1,4 @@
-﻿// Package http2 serves inspected HTTP/2 traffic, both plaintext prior-knowledge
+// Package http2 serves inspected HTTP/2 traffic, both plaintext prior-knowledge
 // h2c connections and TLS connections terminated by the MITM path.
 package http2
 
@@ -13,8 +13,9 @@ import (
 
 	"github.com/alserok/lightrail/internal/cache"
 	"github.com/alserok/lightrail/internal/errors"
-	"github.com/alserok/lightrail/internal/interceptor/destination"
+	destinationpkg "github.com/alserok/lightrail/internal/interceptor/destination"
 	"github.com/alserok/lightrail/internal/interceptor/handlers/common"
+	"github.com/alserok/lightrail/internal/interceptor/policies"
 	"github.com/alserok/lightrail/internal/logger"
 	metricsotel "github.com/alserok/lightrail/internal/providers/metrics/otel"
 	secretproviders "github.com/alserok/lightrail/internal/providers/secrets"
@@ -51,10 +52,10 @@ type handler struct {
 	// when monitoring is disabled; every method on it is nil-safe.
 	metrics *metricsotel.Recorder
 
-	policies *policy.Set
+	policies *policies.Set
 }
 
-func (h *handler) SetPolicies(p *policy.Set) { h.policies = p }
+func (h *handler) SetPolicies(p *policies.Set) { h.policies = p }
 
 func (h *handler) SetSecretResolver(resolver *secretproviders.Resolver) {
 	h.secretResolver = resolver
@@ -129,6 +130,7 @@ func (h *handler) serveConn(ctx context.Context, conn net.Conn, opts serveOption
 	if e.Is(err, net.ErrClosed) || e.Is(err, http.ErrServerClosed) {
 		return nil
 	}
+
 	return err
 }
 
@@ -136,29 +138,27 @@ func (h *handler) serveRequest(ctx context.Context, w http.ResponseWriter, req *
 	host, port := requestHost(req, opts)
 
 	match := opts.fixedMatch
-	if true {
-		var err error
-		match, err = h.validator.Match(ctx, validator.Request{
-			Host:    host,
-			Port:    port,
-			Method:  req.Method,
-			Path:    req.URL.Path,
-			Headers: req.Header,
-			Query:   req.URL.Query(),
-		})
-		if err != nil {
-			observer := metricsotel.NewRequestObserver(h.metrics, host, req.Method)
-			defer observer.Done()
-			observer.Fail(err)
-			errors.WriteHTTP2JSONError(w, http.StatusForbidden, "egress_denied", "egress is not allowed for this endpoint")
-			return
-		}
+	var err error
+	match, err = h.validator.Match(ctx, validator.Request{
+		Host:    host,
+		Port:    port,
+		Method:  req.Method,
+		Path:    req.URL.Path,
+		Headers: req.Header,
+		Query:   req.URL.Query(),
+	})
+	if err != nil {
+		observer := metricsotel.NewRequestObserver(h.metrics, host, req.Method)
+		defer observer.Done()
+		observer.Fail(err)
+		errors.WriteHTTP2JSONError(w, http.StatusForbidden, "egress_denied", "egress is not allowed for this endpoint")
+		return
 	}
 
 	observer := metricsotel.NewRequestObserver(h.metrics, host, req.Method)
 	defer observer.Done()
 
-	err := serve(ctx, request{
+	err = serve(ctx, request{
 		Writer:          w,
 		Request:         req,
 		Host:            host,
@@ -210,7 +210,7 @@ func serve(ctx context.Context, in request) error {
 		UpstreamTLS:        rp.UpstreamTLS,
 		RateLimiter:        rp.RateLimiter,
 		RateIdentityHeader: rp.RateIdentityHeader,
-		Audit:              policy.AuditEnabled(in.Policies),
+		Audit:              policies.AuditEnabled(in.Policies),
 	}, w)
 }
 
@@ -218,15 +218,15 @@ func serve(ctx context.Context, in request) error {
 // :authority (Host), falling back to the SNI/destination for the host and the
 // original destination for the port, matching the HTTP/1.x handlers.
 func requestHost(req *http.Request, opts serveOptions) (host, port string) {
-	host, port = destination.SplitDestination(req.Host)
+	host, port = destinationpkg.SplitDestination(req.Host)
 	if host == "" {
 		host = opts.fallbackHost
 	}
 	if host == "" {
-		host, _ = destination.SplitDestination(opts.destination)
+		host, _ = destinationpkg.SplitDestination(opts.destination)
 	}
 	if port == "" {
-		_, port = destination.SplitDestination(opts.destination)
+		_, port = destinationpkg.SplitDestination(opts.destination)
 	}
 	return host, port
 }

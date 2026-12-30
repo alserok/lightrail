@@ -75,7 +75,7 @@ Validate the rendered manifests and the policy before applying:
 
 ```bash
 helm template my-app . -f values.yaml
-go run ./cmd/lightrail-sidecar --validate --config lightrail/config.yaml
+go run ./cmd/lightrail --validate --config lightrail/config.yaml
 ```
 
 See [docs/kubernetes.md](../../../docs/kubernetes.md) and the full working

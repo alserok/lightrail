@@ -16,7 +16,7 @@ const (
 	rejectChain   = "reject-quic"
 )
 
-// Install programs the redirect rules into the current network namespace,
+// MustInstall programs the redirect rules into the current network namespace,
 // replacing any previously installed Lightrail table so the operation is
 // idempotent. It requires root (CAP_NET_ADMIN) and a Linux kernel with
 // nftables support. The rules cover IPv4 and IPv6 together through the inet
@@ -27,6 +27,13 @@ const (
 //   - output non-DNS UDP is rejected with ICMP port-unreachable so QUIC/HTTP3
 //     clients fall back to TCP. Loopback is exempt because container DNS
 //     resolvers rewrite resolver queries to loopback ports.
+// MustInstall is the startup variant of Install.
+func MustInstall(cfg Config) {
+	if err := Install(cfg); err != nil {
+		panic(err)
+	}
+}
+
 func Install(cfg Config) error {
 	if err := cfg.validate(); err != nil {
 		return err

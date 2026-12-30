@@ -146,7 +146,7 @@ Create one with the sidecar's --seal flag:
 
 ```bash
 echo '{"api-token":"super-secret-value","db-password":"db-secret"}' \
-  | go run ./cmd/lightrail-sidecar --seal --key-env LIGHTRAIL_FILE_KEY \
+  | go run ./cmd/lightrail --seal --key-env LIGHTRAIL_FILE_KEY \
     > secrets.enc.json
 ```
 

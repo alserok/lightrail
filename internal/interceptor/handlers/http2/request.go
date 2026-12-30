@@ -1,4 +1,4 @@
-﻿package http2
+package http2
 
 import (
 	"net/http"
@@ -25,5 +25,5 @@ type request struct {
 	SchemaValidator validator.Validator
 	CacheStore      cache.Cache
 	Metrics         *metricsotel.Recorder
-	Policies        *policy.Set
+	Policies        *policies.Set
 }

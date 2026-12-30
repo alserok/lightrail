@@ -49,7 +49,7 @@ Validate before deploying - the parser is strict, so unknown fields are
 errors rather than silent typos:
 
 ```bash
-go run ./cmd/lightrail-sidecar --validate --config examples/configs/config.yaml
+go run ./cmd/lightrail --validate --config examples/configs/config.yaml
 ```
 
 ## Top-level fields

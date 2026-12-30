@@ -1,4 +1,4 @@
-﻿package destination
+package destination
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/alserok/lightrail/internal/config"
-	"github.com/alserok/lightrail/internal/interceptor/policies/dns"
 	lrerrors "github.com/alserok/lightrail/internal/errors"
+	"github.com/alserok/lightrail/internal/interceptor/policies/dns"
 )
 
 type fakeResolver struct {
