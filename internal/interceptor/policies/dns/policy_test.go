@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 
 	"github.com/alserok/lightrail/internal/config"
@@ -123,8 +124,9 @@ func TestProxyBlocksRebindingAndDeniedNames(t *testing.T) {
 		t.Fatalf("ListenPacket() error = %v", err)
 	}
 	defer upstream.Close()
-	answerIP := "93.184.216.34"
-	queries := 0
+	var answerIP atomic.Value
+	answerIP.Store("93.184.216.34")
+	var queries atomic.Int64
 	go func() {
 		buf := make([]byte, 512)
 		for {
@@ -132,8 +134,8 @@ func TestProxyBlocksRebindingAndDeniedNames(t *testing.T) {
 			if err != nil {
 				return
 			}
-			queries++
-			resp := appendAnswer(buf[:n], answerIP)
+			queries.Add(1)
+			resp := appendAnswer(buf[:n], answerIP.Load().(string))
 			_, _ = upstream.WriteTo(resp, addr)
 		}
 	}()
@@ -149,7 +151,7 @@ func TestProxyBlocksRebindingAndDeniedNames(t *testing.T) {
 	proxy := NewProxy(cfg, policy, nil)
 
 	// Private answer from upstream is treated as rebinding and refused.
-	answerIP = "10.0.0.7"
+	answerIP.Store("10.0.0.7")
 	resp, err := proxy.handle(context.Background(), buildQuery(7, "rebind.example.com", TypeA), "127.0.0.1:5000")
 	if err != nil {
 		t.Fatalf("handle(rebind) error = %v", err)
@@ -159,17 +161,17 @@ func TestProxyBlocksRebindingAndDeniedNames(t *testing.T) {
 	}
 
 	// Denied names never reach upstream.
-	before := queries
+	before := queries.Load()
 	resp, err = proxy.handle(context.Background(), buildQuery(8, "blocked.example.com", TypeA), "127.0.0.1:5000")
 	if err != nil {
 		t.Fatalf("handle(denied) error = %v", err)
 	}
-	if rcodeOf(resp) != 3 || queries != before {
-		t.Fatalf("denied rcode = %d, upstream queries delta = %d", rcodeOf(resp), queries-before)
+	if rcodeOf(resp) != 3 || queries.Load() != before {
+		t.Fatalf("denied rcode = %d, upstream queries delta = %d", rcodeOf(resp), queries.Load()-before)
 	}
 
 	// Public answer is forwarded.
-	answerIP = "93.184.216.34"
+	answerIP.Store("93.184.216.34")
 	resp, err = proxy.handle(context.Background(), buildQuery(9, "example.com", TypeA), "127.0.0.1:5000")
 	if err != nil {
 		t.Fatalf("handle(allowed) error = %v", err)

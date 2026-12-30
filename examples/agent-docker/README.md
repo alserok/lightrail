@@ -360,7 +360,7 @@ This example is self-contained; every service it runs lives under
 | Path | Role |
 |---|---|
 | `docker-compose.yml` | Stack: OpenAI/Ollama/MCP servers, Vault + seed, Redis, Lightrail, redirect rules, agent |
-| `lightrail/config.yaml` | Egress policy (validate with `go run ./cmd/lightrail --validate --config examples/agent-docker/lightrail/config.yaml`) |
+| `lightrail/config.yaml` | Egress policy |
 | `openai-mock/server.py` | OpenAI-compatible `/v1/chat/completions` over TLS with SSE streaming, scripted tool calls, and required mTLS client certificates |
 | `ollama/server.py` | Deterministic mock Ollama `/api/chat` with NDJSON streaming, plus `/demo/*` policy self-check routes |
 | `mcp/server.py` | Real MCP server (official Python MCP SDK) over stateless Streamable HTTP JSON responses, including the policy-denied `delete_all` tool |

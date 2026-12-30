@@ -299,7 +299,7 @@ bypass the redirect.
 | `mcp.yaml` | Real MCP server Deployment and Service |
 | `vault.yaml` | Vault dev Deployment, Service, and secret-seeding Job |
 | `redis.yaml` | Redis Deployment and Service |
-| `lightrail/config.yaml` | Kubernetes egress policy (validate with `go run ./cmd/lightrail --validate --config examples/agent-k8s/lightrail/config.yaml`) |
+| `lightrail/config.yaml` | Kubernetes egress policy |
 | `certs/` | Demo CA, a CA-signed mock certificate valid for `openai-mock` and `api.openai.com`, and the CA-signed Lightrail mTLS client certificate (demo-only) |
 | `images/openai-mock.Dockerfile`, `images/ollama.Dockerfile` | Images for the two mock servers, built from the shared Python sources |
 | `../agent-docker/agent/`, `../agent-docker/mcp/` | Shared agent and MCP server source, requirements, and Dockerfiles |
@@ -325,8 +325,7 @@ and requirements; keep the shared files in sync when changing demo behavior.
   invalid policy reloads are rejected and the previous generation keeps
   serving. Certificate or image changes still require
   `kubectl rollout restart deployment/agent`.
-- **Policy validation and guardrails:** validate config changes with
-  `--validate` / `--simulate` before applying, and optionally apply
+- **Policy guardrails:** optionally apply
   [`deploy/k8s/validating-admission-policy.yaml`](../../deploy/k8s/validating-admission-policy.yaml)
   to enforce the sidecar/redirect security contexts at admission time. See
   [docs/kubernetes.md](../../docs/kubernetes.md).

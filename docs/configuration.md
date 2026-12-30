@@ -45,12 +45,7 @@ secrets_provider: []
 #   prometheus_port: 9090
 ```
 
-Validate before deploying - the parser is strict, so unknown fields are
-errors rather than silent typos:
-
-```bash
-go run ./cmd/lightrail --validate --config examples/configs/config.yaml
-```
+The parser is strict, so unknown fields are errors rather than silent typos.
 
 ## Top-level fields
 
@@ -238,8 +233,7 @@ never stored in the response cache.
 
 `mitm_hosts` lists hostnames for which TLS should be intercepted (MITM).
 Requires `mitm_ca_cert` and `mitm_ca_key` paths to a CA certificate/key pair.
-Both files are read and verified when the sidecar starts (not by
-`lightrail-sidecar --validate`, which only parses the file), and Lightrail refuses
+Both files are read and verified when the sidecar starts, and Lightrail refuses
 to start if either is wrong:
 
 - **The certificate must be a CA.** It has to carry the `CA:TRUE` basic
@@ -393,33 +387,6 @@ limits, DNS proxy, and secret-provider configuration changes require a
 restart and are logged as such. In-flight requests finish on their old
 generation; retired caches are closed on shutdown.
 
-### Offline policy dry-run / simulation
-
-`--simulate` evaluates a hypothetical request against the parsed config
-without opening listeners or dialing upstream:
-
-```bash
-lightrail-sidecar --config examples/configs/simulate.yaml --simulate <<'JSON'
-{
-  "host": "127.0.0.1",
-  "port": "8080",
-  "method": "POST",
-  "path": "/mcp",
-  "destination": "127.0.0.1:8080",
-  "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_weather"}},
-  "response_body": {"ok": true}
-}
-JSON
-```
-
-The command prints JSON with `allowed`, the matched `rule_index`/`endpoint`,
-a `reason` when denied, and per-stage `checks` (rule match, destination,
-request schema, MCP policy, response schema, configured masking/rate limit).
-It exits `0` when allowed, `2` when denied, and `1` on invalid input.
-`examples/configs/simulate.yaml` is a self-contained policy used by the CI
-dry-run checks; the `quality` workflow validates every checked-in example
-config and asserts both an allowed and a denied simulated request.
-
 ### Audit and metrics
 
 `audit.enabled` adds structured `audit request`, `audit request outcome`, and
@@ -434,8 +401,7 @@ The example in [`examples/agent-k8s/`](../examples/agent-k8s/) deploys the
 agent and transparent sidecar with kustomize. The sidecar reads its ConfigMap
 file directly, so policy updates hot-reload when the projected ConfigMap file
 changes (or after `kubectl rollout restart` to pick up cert/image changes).
-Use `--simulate` in CI or an admission policy check to review policy changes
-before rollout; see [Kubernetes](kubernetes.md).
+See [Kubernetes](kubernetes.md).
 
 ## Error codes
 

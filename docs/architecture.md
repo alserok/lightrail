@@ -81,8 +81,8 @@ buffered path so the complete body can be validated before delivery.
   `--install-redirect` (pure-Go nftables over netlink, root + `NET_ADMIN`,
   then exits); a non-root sidecar does the proxying. No shell dependency, no
   control plane, no CRDs. A Helm library chart, a ValidatingAdmissionPolicy
-  enforcing the sidecar/redirect security contexts, and CI `--validate` /
-  `--simulate` checks cover operations.
+  enforcing the sidecar/redirect security contexts, and manual Kubernetes
+  examples cover operations.
 - **Hot reload.** The sidecar watches its config file, compiles and validates
   the candidate configuration, then atomically swaps the data plane; invalid
   reloads are rejected while the previous generation keeps serving.

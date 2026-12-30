@@ -1,5 +1,4 @@
-# Egress policy for the LangChain/LangGraph agent demo. Validate locally with:
-#   go run ./cmd/lightrail --validate --config examples/agent-docker/lightrail/config.yaml
+# Egress policy for the LangChain/LangGraph agent demo.
 #
 # Rules match on the HTTP Host header (plain HTTP) or TLS SNI (HTTPS).
 # Everything that matches no rule is denied.

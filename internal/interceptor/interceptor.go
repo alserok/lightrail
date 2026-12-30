@@ -36,8 +36,6 @@ const (
 	peekTimeout = 10 * time.Second
 )
 
-// TODO: support databases, queues, gRPC, etc.
-
 // Interceptor accepts redirected egress connections.
 type Interceptor interface {
 	Run(ctx context.Context) error
@@ -278,7 +276,7 @@ func (i *interceptor) Run(ctx context.Context) error {
 		// Add enqueues without waiting, so the accept loop keeps serving while
 		// connectionPool workers handle connections concurrently. The span must
 		// live inside the task: it ends when the connection finishes.
-		err = i.connectionPool.Add(ctx, func() error {
+		taskErr := i.connectionPool.Add(ctx, func() error {
 			spanCtx, span := otel.Tracer.Start(ctx, "lightrail.proxy")
 			defer span.End()
 
@@ -287,19 +285,19 @@ func (i *interceptor) Run(ctx context.Context) error {
 
 			span.SetAttributes(attribute.String("network.peer.address", client.RemoteAddr().String()))
 
-			if err = i.handleConnection(spanCtx, client); err != nil {
-				span.RecordError(err)
-				i.l.Debug("connection closed", "error", err)
+			if connErr := i.handleConnection(spanCtx, client); connErr != nil {
+				span.RecordError(connErr)
+				i.l.Debug("connection closed", "error", connErr)
 			}
 
 			return nil
 		})
-		if err != nil {
+		if taskErr != nil {
 			_ = client.Close()
 			if ctx.Err() != nil {
 				return nil
 			}
-			i.l.Warn("reject connection", "error", err)
+			i.l.Warn("reject connection", "error", taskErr)
 		}
 	}
 }

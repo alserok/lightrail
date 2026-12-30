@@ -11,7 +11,6 @@ func TestExampleConfigsLoadAndValidate(t *testing.T) {
 		"../../examples/agent-k8s/lightrail/config.yaml",
 		"../../examples/configs/config.yaml",
 		"../../examples/configs/deny-all.yaml",
-		"../../examples/configs/simulate.yaml",
 	}
 	for _, path := range paths {
 		path := filepath.FromSlash(path)

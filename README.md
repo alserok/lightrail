@@ -111,13 +111,6 @@ transparent sidecar by default; the offline operations are flags on the same
 binary, so the container image is all you ever deploy:
 
 ```bash
-# Validate a config with the exact checks startup enforces
-go run ./cmd/lightrail --validate --config examples/configs/config.yaml
-
-# Same thing through the published image
-docker run --rm -v "${PWD}/examples/configs/config.yaml:/c.yaml:ro" \
-  ghcr.io/alserok/lightrail:latest --validate --config /c.yaml
-
 # Seal secrets for the encrypted-file provider (key via env or file)
 echo '{"api-token":"plaintext"}' | go run ./cmd/lightrail \
   --seal --key-env LIGHTRAIL_FILE_KEY > secrets.enc.json
@@ -203,7 +196,7 @@ gzip/deflate/br/zstd decoding), incremental SSE/NDJSON streaming over
 HTTP/1.1 or HTTP/2, upstream HTTP/2 over TLS when negotiated, secret
 brokering with TTL/stale/single-flight refresh and dynamic lease renewal,
 DNS name policy with an optional policy-aware DNS proxy, response caching,
-structured audit logging, hot reload, offline `--simulate` policy dry-run,
+structured audit logging, hot reload,
 OpenTelemetry tracing and metrics, and manual Kubernetes injection/examples.
 
 **Not yet implemented:** gRPC, SQL, WebSocket; there is no Kubernetes
@@ -220,7 +213,7 @@ operator or mutating webhook — injection is manual/kustomize-based.
   response masking run before cache storage and client delivery, so invalid
   bodies are refused and cached entries are already redacted.
 - Secrets are redacted from structured logs.
-- Config is strictly validated at startup (`lightrail-sidecar --validate --config …` runs the same checks pre-deploy).
+- Config is strictly validated at startup.
 - `--install-redirect` is a one-shot privileged step (root/`NET_ADMIN`, pure-Go
   nftables); the sidecar itself runs unprivileged as uid `65532`.
 - One binary, no control plane — configuration travels through GitOps/CI.
